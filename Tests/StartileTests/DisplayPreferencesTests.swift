@@ -1,0 +1,125 @@
+import AppKit
+import Carbon.HIToolbox
+import Testing
+@testable import Startile
+
+@MainActor
+struct DisplayPreferencesTests {
+    @Test func olderLayoutsUseDefaultTileSizeAndNewScaleAffectsGeometry() throws {
+        let data = Data(#"{"columns":3,"groupGap":24,"tileGap":8,"sidebarVisible":true,"sidebarWidth":236}"#.utf8)
+        var options = try JSONDecoder().decode(BoardOptions.self, from: data)
+        #expect(options.tileSize == 42)
+        #expect(options.iconRatio == 40)
+        #expect(options.iconScale == 0.9)
+        #expect(options.appTileNamesVisible)
+        #expect(!options.folderTileNamesVisible)
+        options.tileSize = 62
+        options.iconRatio = 100
+        options.appTileNamesVisible = false
+        #expect(!options.appTileNamesVisible)
+        #expect(!options.folderTileNamesVisible)
+        options.folderTileNamesVisible = true
+        #expect(!options.appTileNamesVisible)
+        #expect(options.folderTileNamesVisible)
+        #expect(options.isValid)
+        let group = TileGroup(name: "应用", tiles: [BoardTile(id: "test", size: .small)])
+        let layout = GroupPlacement(group: group, tileGap: options.tileGap, tileSide: CGFloat(options.tileSize))
+        let tile = try #require(layout.tiles.first)
+        #expect(layout.frame(for: tile).width == 62)
+        #expect(try JSONDecoder().decode(BoardOptions.self, from: JSONEncoder().encode(options)) == options)
+    }
+
+    @Test func directNumericEntryRejectsInvalidAndOutsideValues() {
+        #expect(SettingNumber.validated("  175 ", in: 160...340) == 175)
+        #expect(SettingNumber.validated("340", in: 160...340) == 340)
+        #expect(SettingNumber.validated("159", in: 160...340) == nil)
+        #expect(SettingNumber.validated("341", in: 160...340) == nil)
+        #expect(SettingNumber.validated("180.5", in: 160...340) == nil)
+        #expect(SettingNumber.validated("200px", in: 160...340) == nil)
+    }
+
+    @Test func legacyIconRatioRetainsItsSizeOnTheNewScale() throws {
+        let data = Data(#"{"columns":3,"groupGap":24,"tileGap":8,"sidebarVisible":true,"sidebarWidth":236,"savedIconRatio":150}"#.utf8)
+        var options = try JSONDecoder().decode(BoardOptions.self, from: data)
+        #expect(options.iconRatio == 100)
+        #expect(options.iconScale == 1.5)
+        #expect(options.isValid)
+        options.iconRatio = 0
+        #expect(options.iconScale == 0.5)
+        #expect(options.isValid)
+        options.iconRatio = 101
+        #expect(!options.isValid)
+    }
+
+    @Test func tileAppearanceDefaultsAndOverridesRoundTrip() throws {
+        let data = Data(#"{"columns":3,"groupGap":24,"tileGap":8,"sidebarVisible":true,"sidebarWidth":236}"#.utf8)
+        var options = try JSONDecoder().decode(BoardOptions.self, from: data)
+        #expect(!options.appIconColorEnabled)
+        #expect(options.customTileCornerRadius == nil)
+        #expect(options.tileCornerRadius(shortSide: 100) == 22)
+        options.appIconColorEnabled = true
+        options.tileCornerRadius = 30
+        #expect(options.tileCornerRadius(shortSide: 42) == 21)
+        #expect(options.tileCornerRadius(shortSide: 100) == 30)
+        #expect(try JSONDecoder().decode(BoardOptions.self, from: JSONEncoder().encode(options)) == options)
+        options.tileCornerRadius = 57
+        #expect(!options.isValid)
+        options.customTileCornerRadius = nil
+        options.appIconColorEnabled = false
+        #expect(options == BoardOptions())
+    }
+
+    @Test func appIconColorIgnoresTransparentPaddingAndChoosesReadableText() throws {
+        let size = CGSize(width: 32, height: 32)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor(srgbRed: 0.1, green: 0.2, blue: 0.7, alpha: 1).setFill()
+            rect.insetBy(dx: 8, dy: 8).fill()
+            return true
+        }
+        let color = try #require(AppIconColor.sample(image))
+        #expect(abs(color.red - 0.1) < 0.03)
+        #expect(abs(color.green - 0.2) < 0.03)
+        #expect(abs(color.blue - 0.7) < 0.03)
+        #expect(!color.prefersDarkText)
+        #expect(AppIconColor(red: 1, green: 1, blue: 1).prefersDarkText)
+        #expect(AppIconColor.sample(NSImage(size: size, flipped: false) { _ in true }) == nil)
+    }
+
+    @Test func tileArtworkRemovesRecognizableBackplateAndKeepsCentralMark() throws {
+        let size = CGSize(width: 160, height: 160)
+        let icon = NSImage(size: size, flipped: false) { rect in
+            NSColor(srgbRed: 0.14, green: 0.82, blue: 0.34, alpha: 1).setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 10, dy: 10), xRadius: 28, yRadius: 28).fill()
+            NSColor.white.setFill()
+            CGRect(x: 58, y: 58, width: 44, height: 44).fill()
+            return true
+        }
+        let artwork = try #require(TileIconArtwork.make(icon))
+        let glyph = try #require(artwork.foreground)
+        let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect(artwork.color.green > 0.8)
+        #expect(rep.colorAt(x: 35, y: 80)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 1)
+        let unplated = NSImage(size: size, flipped: false) { _ in
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: CGRect(x: 50, y: 50, width: 60, height: 60)).fill()
+            return true
+        }
+        #expect(TileIconArtwork.make(unplated)?.foreground == nil)
+    }
+
+    @Test func keyboardRecorderUsesPhysicalKeyAndCarbonModifiers() throws {
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero,
+            modifierFlags: [.control, .shift], timestamp: 0, windowNumber: 0, context: nil,
+            characters: "K", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: UInt16(kVK_ANSI_K)))
+        let shortcut = try #require(ShortcutBinding(event: event))
+        #expect(shortcut.keyCode == kVK_ANSI_K)
+        #expect(shortcut.modifiers == controlKey | shiftKey)
+        #expect(shortcut.display == "⌃⇧K")
+        let unmodified = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero,
+            modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+            characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: UInt16(kVK_ANSI_K)))
+        #expect(ShortcutBinding(event: unmodified) == nil)
+    }
+}
