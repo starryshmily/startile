@@ -134,7 +134,7 @@ struct SettingsView: View {
                         switchSetting("自动取色", $state.options.appIconColorEnabled, defaultValue: boardDefaults.appIconColorEnabled)
                             .help("将 App 图标和磁贴背景融合。")
                         slider("磁贴圆角", $state.options.tileCornerRadius, BoardOptions.tileCornerRange, fine: true,
-                               help: "默认按应用图标的圆角比例缩放，手动设置后使用固定圆角。") {
+                               help: "所有尺寸共用同一圆角半径。默认由基础磁贴大小决定，超过磁贴短边一半时自动限制。") {
                             state.options.customTileCornerRadius = nil
                         }
                         slider("磁贴大小", $state.options.tileSize, 32...76, defaultValue: boardDefaults.tileSize,
@@ -271,10 +271,20 @@ struct SettingsView: View {
                     }
                 }
             case .about:
-                AboutView()
+                AboutView(openHelp: { state.openHelp?() })
             }
         }
         .formStyle(.grouped)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if selection == .about {
+                Text("版本 \(ReleaseInfo.version)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(.bar)
+            }
+        }
         .id(selection)
     }
 

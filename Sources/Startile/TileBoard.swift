@@ -41,6 +41,8 @@ struct BoardTile: Codable, Identifiable {
     var position: TileCell?
     var folder: TileFolder?
     var folderSpan: TileSpan?
+    var folderGridPosition: TileCell?
+    var freeGridPosition: TileCell?
 
     var columns: Int { folder != nil ? folderSpan?.columns ?? size.width : size.width }
     var rows: Int { folder != nil ? folderSpan?.rows ?? size.height : size.height }
@@ -75,6 +77,8 @@ final class TileBoard {
         var id = UUID()
         var manual = false
         var locked = false
+        var disablesAppAutoAlignment: Bool?
+        var autoAlignApps: Bool { !(disablesAppAutoAlignment ?? false) }
         var groups: [TileGroup] = []
     }
 
@@ -143,6 +147,29 @@ final class TileBoard {
     var pageID: UUID { layout.pages[pageIndex].id }
     var locked: Bool { layout.pages[pageIndex].locked }
     var canAddPage: Bool { pageCount < 20 }
+    var autoAlignApps: Bool { layout.pages[pageIndex].autoAlignApps }
+
+    func setAutoAlignApps(_ enabled: Bool) {
+        guard !locked, autoAlignApps != enabled else { return }
+        var next = layout
+        if !enabled {
+            for index in next.groups.indices {
+                Self.saveFreePositions(in: &next.groups[index], autoAlignApps: true)
+            }
+        }
+        next.pages[pageIndex].disablesAppAutoAlignment = enabled ? nil : true
+        layout = next
+    }
+
+    private static func saveFreePositions(in group: inout TileGroup, autoAlignApps: Bool) {
+        guard !group.manual else { return }
+        let placements = tiles(in: group, autoAlignApps: autoAlignApps)
+        let positions = Dictionary(uniqueKeysWithValues: placements.map { ($0.id, $0.cell) })
+        for index in group.tiles.indices {
+            let id = group.tiles[index].id
+            group.tiles[index].freeGridPosition = positions[id]
+        }
+    }
 
     func toggleLock() { layout.pages[pageIndex].locked.toggle() }
 
@@ -154,7 +181,7 @@ final class TileBoard {
     func referenceWidth(options: BoardOptions) -> CGFloat {
         if pageIndex == 0 { return placements(options: options).map(\.frame.maxX).max() ?? 0 }
         let first = layout.pages[0]
-        return Self.makePlacements(groups: first.groups, manual: first.manual, options: options)
+        return Self.makePlacements(groups: first.groups, manual: first.manual, autoAlignApps: first.autoAlignApps, options: options)
             .map(\.frame.maxX).max() ?? 0
     }
 
@@ -247,7 +274,7 @@ final class TileBoard {
         return true
     }
 
-    func resizeFolder(_ id: String, in groupID: UUID, span: TileSpan) {
+    func resizeFolder(_ id: String, in groupID: UUID, span: TileSpan, anchor: TileCell? = nil) {
         updateGroup(groupID) { group in
             guard let index = group.tiles.firstIndex(where: { $0.id == id && $0.folder != nil }) else { return }
             var folder = group.tiles[index]
@@ -255,7 +282,8 @@ final class TileBoard {
             let rows = min(group.width, max(1, span.rows))
             folder.folderSpan = TileSpan(columns: columns, rows: rows)
             if group.manual, let position = Self.tiles(in: group).first(where: { $0.id == id })?.cell {
-                folder.position = TileCell(x: min(position.x, group.width - columns), y: position.y)
+                let desired = anchor ?? position
+                folder.position = TileCell(x: min(max(0, desired.x), group.width - columns), y: max(0, desired.y))
                 group.tiles.remove(at: index)
                 group.tiles.insert(folder, at: 0)
             } else {
@@ -266,7 +294,7 @@ final class TileBoard {
 
     func previewGroupOrder(_ source: UUID, over target: UUID, options: BoardOptions) -> [GroupPlacement]? {
         reorderedGroups(source, over: target, options: options).map {
-            Self.makePlacements(groups: $0, manual: manual, options: options)
+            Self.makePlacements(groups: $0, manual: manual, autoAlignApps: autoAlignApps, options: options)
         }
     }
 
@@ -315,13 +343,16 @@ final class TileBoard {
     }
 
     func setManual(_ enabled: Bool, group: TileGroup) {
-        let positions = Dictionary(uniqueKeysWithValues: Self.tiles(in: group).map { ($0.id, $0.cell) })
+        let positions = Dictionary(uniqueKeysWithValues: Self.tiles(in: group, autoAlignApps: autoAlignApps)
+            .map { ($0.id, $0.cell) })
         updateGroup(group.id) {
             $0.manual = enabled
             if enabled {
                 for index in $0.tiles.indices {
                     $0.tiles[index].position = positions[$0.tiles[index].id]
                 }
+            } else {
+                for index in $0.tiles.indices { $0.tiles[index].folderGridPosition = nil }
             }
         }
     }
@@ -356,25 +387,31 @@ final class TileBoard {
     func placeTile(_ id: String, from source: UUID? = nil, fromFolder: String? = nil,
                    in destination: UUID, at cell: TileCell? = nil, insertion: TileInsertion = .end) -> Bool {
         guard let next = layoutPlacingTile(id, from: source, fromFolder: fromFolder,
-                                          in: destination, at: cell, insertion: insertion) else { return false }
+                                          in: destination, at: cell, insertion: insertion, autoAlignApps: autoAlignApps) else { return false }
         layout = next
         return true
     }
 
     func previewInsertion(_ id: String, from source: UUID?, fromFolder: String?, in destination: UUID,
-                          insertion: TileInsertion, options: BoardOptions) -> [GroupPlacement]? {
+                          at cell: TileCell? = nil, insertion: TileInsertion, options: BoardOptions) -> [GroupPlacement]? {
         guard let next = layoutPlacingTile(id, from: source, fromFolder: fromFolder,
-                                          in: destination, at: nil, insertion: insertion) else { return nil }
-        return Self.makePlacements(groups: next.groups, manual: next.manual, options: options)
+                                          in: destination, at: cell, insertion: insertion, autoAlignApps: autoAlignApps) else { return nil }
+        return Self.makePlacements(groups: next.groups, manual: next.manual, autoAlignApps: autoAlignApps, options: options)
     }
 
     private func layoutPlacingTile(_ id: String, from source: UUID?, fromFolder: String?,
-                                   in destination: UUID, at cell: TileCell?, insertion: TileInsertion) -> Layout? {
+                                   in destination: UUID, at cell: TileCell?, insertion: TileInsertion,
+                                   autoAlignApps: Bool) -> Layout? {
         guard !locked, let destinationIndex = groups.firstIndex(where: { $0.id == destination }) else { return nil }
         let sourceIndex = groups.firstIndex { $0.id == source }
         let moved = fromFolder == nil ? sourceIndex.flatMap { groups[$0].tiles.first { $0.id == id } } : nil
         guard validSource(id, groupIndex: sourceIndex, requestedGroup: source, folderID: fromFolder) else { return nil }
         var next = layout
+        if !autoAlignApps {
+            for index in Set([destinationIndex, sourceIndex ?? destinationIndex]) {
+                Self.saveFreePositions(in: &next.groups[index], autoAlignApps: false)
+            }
+        }
         var group = next.groups[destinationIndex]
         let existing = group.tiles.first { $0.id == id }
         var tile = moved ?? existing ?? BoardTile(id: id)
@@ -382,18 +419,22 @@ final class TileBoard {
             tile.folderSpan = TileSpan(columns: min(span.columns, group.width), rows: min(span.rows, group.width))
         }
         tile.position = nil
+        tile.folderGridPosition = nil
+        tile.freeGridPosition = nil
+        let occupied = cell == nil ? [] : Self.tiles(in: group, autoAlignApps: autoAlignApps).filter { $0.id != id }
         group.tiles.removeAll { $0.id == id }
         if group.manual, case let .before(anchor) = insertion {
             guard let reordered = Self.inserting(tile, before: anchor, in: next.groups[destinationIndex]) else { return nil }
             group.tiles = reordered
         } else {
-            if group.manual, let cell {
+            if let cell, group.manual || !autoAlignApps || tile.folder != nil {
                 let width = min(tile.columns, group.width)
                 let pos = TileCell(x: min(max(0, cell.x), group.width - width), y: min(1_000, max(0, cell.y)))
-                guard !Self.tiles(in: next.groups[destinationIndex]).contains(where: {
-                    $0.id != id && $0.intersects(pos, width: width, height: tile.rows)
-                }) else { return nil }
-                tile.position = pos
+                let height = min(tile.rows, group.width)
+                guard !occupied.contains(where: { $0.intersects(pos, width: width, height: height) }) else { return nil }
+                if group.manual { tile.position = pos }
+                else if !autoAlignApps { tile.freeGridPosition = pos }
+                else { tile.folderGridPosition = pos }
             }
             let insertAt: Int
             if !group.manual, case let .before(anchor) = insertion {
@@ -466,7 +507,7 @@ final class TileBoard {
 
     @discardableResult
     func putInFolder(_ appID: String, from source: UUID? = nil, fromFolder: String? = nil,
-                     folderID: String, in groupID: UUID) -> Bool {
+                     folderID: String, in groupID: UUID, insertion: TileInsertion? = nil) -> Bool {
         guard !locked, let destination = groups.firstIndex(where: { $0.id == groupID }),
               let tileIndex = groups[destination].tiles.firstIndex(where: { $0.id == folderID }),
               var folder = groups[destination].tiles[tileIndex].folder else { return false }
@@ -475,9 +516,17 @@ final class TileBoard {
               validSource(appID, groupIndex: sourceIndex, requestedGroup: source, folderID: fromFolder),
               sourceIndex.map({ index in !groups[index].tiles.contains { $0.id == appID && $0.folder != nil } }) ?? true
         else { return false }
+        if let existing = folder.apps.firstIndex(of: appID) {
+            if insertion != nil { folder.apps.remove(at: existing) }
+        } else if folder.apps.count >= 250 { return false }
         if !folder.apps.contains(appID) {
-            guard folder.apps.count < 250 else { return false }
-            folder.apps.append(appID)
+            let index: Int
+            if case .before(let anchor) = insertion {
+                index = folder.apps.firstIndex(of: anchor) ?? folder.apps.endIndex
+            } else {
+                index = folder.apps.endIndex
+            }
+            folder.apps.insert(appID, at: index)
         }
         var next = layout
         next.groups[destination].tiles[tileIndex].folder = folder
@@ -540,6 +589,19 @@ final class TileBoard {
         }
     }
 
+    func reorderFolderItems(_ ids: [String], folderID: String, in groupID: UUID) {
+        let moving = Set(ids)
+        guard ids.count > 1, moving.count == ids.count else { return }
+        updateGroup(groupID) { group in
+            guard let index = group.tiles.firstIndex(where: { $0.id == folderID }),
+                  var folder = group.tiles[index].folder,
+                  folder.apps.filter({ moving.contains($0) }).count == ids.count else { return }
+            var updated = ids.makeIterator()
+            folder.apps = folder.apps.map { id in moving.contains(id) ? updated.next() ?? id : id }
+            group.tiles[index].folder = folder
+        }
+    }
+
     func takeOutOfFolder(_ appID: String, folderID: String, in groupID: UUID) {
         placeTile(appID, from: groupID, fromFolder: folderID, in: groupID)
     }
@@ -564,13 +626,13 @@ final class TileBoard {
     func placements(forPage index: Int, options: BoardOptions) -> [GroupPlacement] {
         let page = layout.pages[index]
         if let cached = placementCache[page.id], cached.options == options { return cached.placements }
-        let placed = Self.makePlacements(groups: page.groups, manual: page.manual, options: options)
+        let placed = Self.makePlacements(groups: page.groups, manual: page.manual, autoAlignApps: page.autoAlignApps, options: options)
         placementCache[page.id] = (options, placed)
         return placed
     }
 
-    private static func makePlacements(groups: [TileGroup], manual: Bool, options: BoardOptions) -> [GroupPlacement] {
-        let sized = groups.map { GroupPlacement(group: $0, tileGap: options.tileGap, tileSide: CGFloat(options.tileSize)) }
+    private static func makePlacements(groups: [TileGroup], manual: Bool, autoAlignApps: Bool, options: BoardOptions) -> [GroupPlacement] {
+        let sized = groups.map { GroupPlacement(group: $0, tileGap: options.tileGap, tileSide: CGFloat(options.tileSize), autoAlignApps: autoAlignApps) }
         var placed: [GroupPlacement] = []
         var pending: [GroupPlacement] = []
         for var item in sized {
@@ -631,6 +693,9 @@ final class TileBoard {
                       && Self.valid(group.position, x: 214, y: 857)
                       && group.tiles.allSatisfy { tile in
                           Self.validAppID(tile.id) && Self.valid(tile.position, x: 14, y: 1_000)
+                              && Self.valid(tile.folderGridPosition, x: 14, y: 1_000)
+                              && Self.valid(tile.freeGridPosition, x: 14, y: 1_000)
+                              && (tile.folderGridPosition == nil || tile.folder != nil)
                               && (tile.folderSpan.map { (1...14).contains($0.columns) && (1...14).contains($0.rows) && tile.folder != nil } ?? true)
                               && (tile.folder.map { folder in
                                   tile.id.hasPrefix("startile.folder.") && folder.name.count <= 200
@@ -657,9 +722,11 @@ final class TileBoard {
         var errorDescription: String? { "布局文件包含超出范围的设置，或文件版本不受支持。" }
     }
 
-    static func tiles(in group: TileGroup) -> [BoardPlacement<BoardTile>] {
-        pack(group.tiles, columns: group.width, keepOrder: !group.manual, desired: { group.manual ? $0.position : nil },
-             size: { (min($0.columns, group.width), min($0.rows, group.width)) })
+    static func tiles(in group: TileGroup, autoAlignApps: Bool = true) -> [BoardPlacement<BoardTile>] {
+        pack(group.tiles, columns: group.width, keepOrder: !group.manual, desired: { tile in
+            if group.manual { return tile.position }
+            return autoAlignApps ? tile.folderGridPosition : tile.freeGridPosition ?? tile.folderGridPosition
+        }, size: { (min($0.columns, group.width), min($0.rows, group.width)) })
     }
 
     /// Reserve valid explicit positions before filling unassigned or overlapping cells.
@@ -709,7 +776,6 @@ struct BoardOptions: Codable, Equatable {
     var customTileCornerRadius: Int? = nil
     var hidesAppTileNames: Bool? = nil
     var showsFolderTileNames: Bool? = nil
-
     var appTileNamesVisible: Bool {
         get { !(hidesAppTileNames ?? false) }
         set { hidesAppTileNames = newValue ? nil : true }
@@ -736,13 +802,12 @@ struct BoardOptions: Codable, Equatable {
     }
 
     var tileCornerRadius: Int {
-        get { customTileCornerRadius ?? Int(tileCornerRadius(shortSide: CGFloat(tileSize)).rounded()) }
+        get { customTileCornerRadius ?? Int((CGFloat(tileSize) * 0.22).rounded()) }
         set { customTileCornerRadius = newValue }
     }
 
     func tileCornerRadius(shortSide: CGFloat) -> CGFloat {
-        // Standard app-icon proportions, scaled for each tile when no custom radius is set.
-        min(shortSide / 2, customTileCornerRadius.map { CGFloat($0) } ?? shortSide * 0.22)
+        min(shortSide / 2, CGFloat(tileCornerRadius))
     }
 
     var isValid: Bool {
@@ -760,10 +825,12 @@ struct GroupPlacement: Identifiable {
     let group: TileGroup
     let tileGap: Int
     let tileSide: CGFloat
+    let autoAlignApps: Bool
     let tiles: [BoardPlacement<BoardTile>]
     var frame: CGRect
     var id: UUID { group.id }
     var pitch: CGFloat { tileSide + CGFloat(tileGap) }
+    var usesFreePlacement: Bool { group.manual || !autoAlignApps }
 
     func frame(for tile: BoardPlacement<BoardTile>) -> CGRect {
         CGRect(x: frame.minX + CGFloat(tile.cell.x) * pitch,
@@ -809,17 +876,28 @@ struct GroupPlacement: Identifiable {
         return before(frames.firstIndex { $0.minY >= point.y } ?? remaining.endIndex)
     }
 
+    func freeFolderSlot(at point: CGPoint, size: TileSize, span: TileSpan?, excluding id: String) -> TileCell? {
+        let width = min(span?.columns ?? size.width, group.width)
+        let height = min(span?.rows ?? size.height, group.width)
+        let x = (point.x - frame.minX + CGFloat(tileGap) / 2) / pitch - CGFloat(width) / 2
+        let y = (point.y - frame.minY - Self.titleHeight + CGFloat(tileGap) / 2) / pitch - CGFloat(height) / 2
+        let cell = TileCell(x: min(group.width - width, max(0, Int(x.rounded()))),
+                            y: min(1_000, max(0, Int(y.rounded()))))
+        return tiles.contains { $0.id != id && $0.intersects(cell, width: width, height: height) } ? nil : cell
+    }
+
     func nearestSlot(to point: CGPoint, size: TileSize, span: TileSpan? = nil, excluding id: String? = nil) -> TileCell {
         let width = min(span?.columns ?? size.width, group.width)
         let height = min(span?.rows ?? size.height, group.width)
         let maxX = group.width - width
-        let maxRow = min(1_000, tiles.map { $0.cell.y + $0.height }.max() ?? 0)
-        let occupied = group.manual ? tiles.filter { $0.id != id } : []
+        let existingRows = tiles.map { $0.cell.y + $0.height }.max() ?? 0
+        let occupied = usesFreePlacement ? tiles.filter { $0.id != id } : []
         let contentX = (point.x - frame.minX + CGFloat(tileGap) / 2) / pitch - CGFloat(width) / 2
         let contentY = (point.y - frame.minY - Self.titleHeight + CGFloat(tileGap) / 2) / pitch - CGFloat(height) / 2
+        let maxRow = min(1_000, max(existingRows, autoAlignApps ? 0 : Int(contentY.rounded()) + 1))
         var nearest = TileCell(x: min(maxX, max(0, Int(contentX.rounded()))),
                                y: min(maxRow, max(0, Int(contentY.rounded()))))
-        if occupied.isEmpty { return nearest }
+        if !occupied.contains(where: { $0.intersects(nearest, width: width, height: height) }) { return nearest }
         var distance = CGFloat.infinity
         for y in 0...maxRow {
             for x in 0...maxX {
@@ -839,17 +917,19 @@ struct GroupPlacement: Identifiable {
     func tileForMerge(at point: CGPoint) -> BoardPlacement<BoardTile>? {
         tiles.first { tile in
             let bounds = frame(for: tile)
-            // Leave room at the edges of a card for reordering without forming a folder.
-            return bounds.insetBy(dx: bounds.width * 0.16, dy: bounds.height * 0.16).contains(point)
+            // Existing folders accept drops nearer their edges. Insertion seams still take precedence.
+            let margin: CGFloat = tile.item.folder == nil ? 0.16 : 0.06
+            return bounds.insetBy(dx: bounds.width * margin, dy: bounds.height * margin).contains(point)
         }
     }
 
     @MainActor
-    init(group: TileGroup, tileGap: Int, tileSide: CGFloat = Self.defaultTileSide) {
+    init(group: TileGroup, tileGap: Int, tileSide: CGFloat = Self.defaultTileSide, autoAlignApps: Bool = true) {
         self.group = group
         self.tileGap = tileGap
         self.tileSide = tileSide
-        tiles = TileBoard.tiles(in: group)
+        self.autoAlignApps = autoAlignApps
+        tiles = TileBoard.tiles(in: group, autoAlignApps: autoAlignApps)
         let rows = max(1, tiles.map { $0.cell.y + $0.height }.max() ?? 0) + (group.manual ? 1 : 0)
         let pitch = tileSide + CGFloat(tileGap)
         frame = CGRect(x: 0, y: 0, width: CGFloat(group.width) * pitch - CGFloat(tileGap),
@@ -876,4 +956,42 @@ struct BoardWidthFit {
     }
 
     func canvasOffset(_ offset: CGFloat) -> CGFloat { offset / scale }
+}
+
+struct FolderResizeGeometry {
+    let original: CGSize
+    let pitch: CGFloat
+    let gap: CGFloat
+    let limit: Int
+    // Negative directions move the leading or top edge, positive the trailing or bottom edge.
+    let horizontal: CGFloat
+    let vertical: CGFloat
+
+    func frame(for translation: CGSize) -> CGRect {
+        let minimum = pitch - gap
+        let maximum = CGFloat(limit) * pitch - gap
+        let width = min(maximum, max(minimum, original.width + horizontal * translation.width))
+        let height = min(maximum, max(minimum, original.height + vertical * translation.height))
+        return CGRect(x: horizontal < 0 ? original.width - width : 0,
+                      y: vertical < 0 ? original.height - height : 0,
+                      width: width, height: height)
+    }
+
+    func attractedFrame(_ frame: CGRect) -> CGRect {
+        let span = span(for: frame.size)
+        func pull(_ length: CGFloat, cells: Int, direction: CGFloat) -> CGFloat {
+            guard direction != 0 else { return length }
+            let delta = CGFloat(cells) * pitch - gap - length
+            return length + delta * max(0, 1 - abs(delta) / (pitch * 0.30)) * 0.35
+        }
+        let width = pull(frame.width, cells: span.columns, direction: horizontal)
+        let height = pull(frame.height, cells: span.rows, direction: vertical)
+        return CGRect(x: horizontal < 0 ? original.width - width : frame.minX,
+                      y: vertical < 0 ? original.height - height : frame.minY, width: width, height: height)
+    }
+
+    func span(for size: CGSize) -> TileSpan {
+        TileSpan(columns: Int(((size.width + gap) / pitch).rounded()),
+                 rows: Int(((size.height + gap) / pitch).rounded()))
+    }
 }

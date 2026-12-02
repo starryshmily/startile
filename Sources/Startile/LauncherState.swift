@@ -74,6 +74,7 @@ final class LauncherState {
     @ObservationIgnored var groupTitleAt: ((CGPoint) -> UUID?)?
     @ObservationIgnored var canPageSwipe: (() -> Bool)?
     @ObservationIgnored var openSettings: (() -> Void)?
+    @ObservationIgnored var openHelp: (() -> Void)?
     var settingsCategory = SettingsView.Category.appearance
     var error: String?
     var renameRequest: UUID?
@@ -90,6 +91,8 @@ final class LauncherState {
     @ObservationIgnored private var installationScan: Task<Void, Never>?
     @ObservationIgnored private var installationMonitors: [DispatchSourceFileSystemObject] = []
     @ObservationIgnored private var icons: [String: NSImage] = [:]
+    @ObservationIgnored private var folderPreviewIcons: [String: NSImage] = [:]
+    @ObservationIgnored private var previewCornerRatios: [String: CGFloat] = [:]
     @ObservationIgnored private var tileArtwork: [String: TileIconArtwork] = [:]
     @ObservationIgnored private var unavailableTileArtwork: Set<String> = []
     private var appIconRevision = false
@@ -302,6 +305,8 @@ final class LauncherState {
             library.tick(force: true)
             if reason == .manual || apps != found {
                 icons.removeAll()
+                folderPreviewIcons.removeAll()
+                previewCornerRatios.removeAll()
                 tileArtwork.removeAll()
                 unavailableTileArtwork.removeAll()
                 appIconRevision.toggle()
@@ -324,6 +329,21 @@ final class LauncherState {
         if let artwork { tileArtwork[app.id] = artwork }
         else { unavailableTileArtwork.insert(app.id) }
         return artwork
+    }
+
+    func folderIconCornerRatio(for app: AppItem) -> CGFloat {
+        if let ratio = previewCornerRatios[app.id] { return ratio }
+        let ratio = AppIcon.previewCornerRatio(folderPreviewIcon(for: app)) ?? 0.18
+        previewCornerRatios[app.id] = ratio
+        return ratio
+    }
+
+    func folderPreviewIcon(for app: AppItem) -> NSImage {
+        _ = appIconRevision
+        if let icon = folderPreviewIcons[app.id] { return icon }
+        let preview = AppIcon.croppedForFolderPreview(icon(for: app))
+        folderPreviewIcons[app.id] = preview
+        return preview
     }
 
     func icon(for app: AppItem) -> NSImage {

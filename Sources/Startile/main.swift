@@ -13,6 +13,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let state = LauncherState()
     private let panel = LauncherPanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: true)
     private var preferences: NSWindow?
+    private var helpWindow: NSWindow?
     private var hotkey: HotKey?
     private var outsideClick: Any?
     private var screenObserver: NSObjectProtocol?
@@ -48,6 +49,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         host.sizingOptions = []
         panel.contentView = host
         state.openSettings = { [weak self] in self?.showSettings() }
+        state.openHelp = { [weak self] in self?.showHelp() }
         state.resizeWindow = { [weak self] in self?.fitWindow() }
         state.configureTrigger = { [weak self] in self?.registerTriggers() }
         state.close = { [weak self] in self?.hide() }
@@ -200,6 +202,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case "close": hide()
             case "toggle": toggle()
             case "settings": showSettings()
+            case "help": showHelp()
             case "about": showAbout()
             default: break
             }
@@ -326,6 +329,21 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         NSApp.activate()
         preferences?.makeKeyAndOrderFront(nil)
+    }
+
+    private func showHelp() {
+        if helpWindow == nil {
+            let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 730, height: 610),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.title = "Startile 帮助"
+            window.isReleasedWhenClosed = false
+            window.level = .floating
+            window.contentView = NSHostingView(rootView: HelpView())
+            window.center()
+            helpWindow = window
+        }
+        NSApp.activate()
+        helpWindow?.makeKeyAndOrderFront(nil)
     }
 
     private func fitWindow(force: Bool = false) {

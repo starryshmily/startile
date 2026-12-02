@@ -32,6 +32,70 @@ enum AppIcon {
             }
         }
     }
+
+    @MainActor
+    static func croppedForFolderPreview(_ icon: NSImage) -> NSImage {
+        let side = 192
+        guard let context = iconBitmap(icon, side: side), let data = context.data else { return icon }
+        let bytes = data.bindMemory(to: UInt8.self, capacity: side * side * 4)
+        var left = side, top = side, right = -1, bottom = -1
+        // Use the visible artwork, excluding faint shadows in macOS icon padding.
+        for y in 0..<side {
+            for x in 0..<side where bytes[(y * side + x) * 4 + 3] >= 48 {
+                left = min(left, x)
+                top = min(top, y)
+                right = max(right, x)
+                bottom = max(bottom, y)
+            }
+        }
+        guard left <= right, top <= bottom else { return icon }
+        let bounds = CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+        let canvas = CGRect(x: 0, y: 0, width: side, height: side)
+        let crop = bounds.insetBy(dx: -2, dy: -2).intersection(canvas)
+        guard crop != canvas, let clipped = context.makeImage()?.cropping(to: crop) else { return icon }
+        return NSImage(cgImage: clipped, size: crop.size)
+    }
+
+
+    private static func squareBackingBounds(_ bytes: UnsafeMutablePointer<UInt8>, side: Int,
+                                            visible: (left: Int, top: Int, right: Int, bottom: Int)) -> CGRect? {
+        var left = side, top = side, right = -1, bottom = -1
+        var solid = 0
+        for y in visible.top...visible.bottom {
+            for x in visible.left...visible.right where bytes[(y * side + x) * 4 + 3] >= 235 {
+                left = min(left, x)
+                top = min(top, y)
+                right = max(right, x)
+                bottom = max(bottom, y)
+                solid += 1
+            }
+        }
+        let width = right - left + 1, height = bottom - top + 1
+        guard min(width, height) >= side / 2,
+              abs(width - height) <= max(width, height) / 12,
+              abs(width - (visible.right - visible.left + 1)) <= 15,
+              abs(height - (visible.bottom - visible.top + 1)) <= 15,
+              Double(solid) >= Double(width * height) * 0.83 else { return nil }
+        for y in [top + height / 10, bottom - height / 10] {
+            let count = (left...right).count { bytes[(y * side + $0) * 4 + 3] >= 235 }
+            guard Double(count) >= Double(width) * 0.72 else { return nil }
+        }
+        return CGRect(x: left, y: top, width: width, height: height)
+    }
+
+    @MainActor
+    static func previewCornerRatio(_ icon: NSImage) -> CGFloat? {
+        let side = 128
+        guard let context = iconBitmap(icon, side: side), let data = context.data else { return nil }
+        let bytes = data.bindMemory(to: UInt8.self, capacity: side * side * 4)
+        guard let bounds = squareBackingBounds(bytes, side: side, visible: (0, 0, side - 1, side - 1)) else { return nil }
+        let x = Int(bounds.minX), y = Int(bounds.minY)
+        let limit = Int(min(bounds.width, bounds.height) / 2)
+        guard let diagonal = (0..<limit).first(where: { bytes[((y + $0) * side + x + $0) * 4 + 3] >= 180 }) else { return nil }
+        // At 45 degrees a circular arc is inset by radius × (1 − 1/√2).
+        return CGFloat(diagonal) / CGFloat(side) / (1 - 1 / sqrt(2.0))
+    }
+
 }
 
 
@@ -90,11 +154,16 @@ struct TileIconArtwork {
     let color: AppIconColor
     // An icon with a detected flat or softly shaded backplate removed.
     let foreground: NSImage?
+    let hasEdgeDetails: Bool
+
+    private enum AccentPixel: UInt8 {
+        case background, candidate, visited, detail
+    }
 
     @MainActor
     static func make(_ icon: NSImage) -> Self? {
         if let artwork = removingBackplate(from: icon) { return artwork }
-        return AppIconColor.sample(icon).map { Self(color: $0, foreground: nil) }
+        return AppIconColor.sample(icon).map { Self(color: $0, foreground: nil, hasEdgeDetails: false) }
     }
 
     @MainActor
@@ -144,6 +213,15 @@ struct TileIconArtwork {
         let lower = min(0.13, max(neutral ? 0.033 : 0.043, variation + (neutral ? 0.013 : 0.025)))
         let upper = lower + (neutral ? 0.052 : 0.09)
 
+        var accents = [AccentPixel](repeating: .background, count: side * side)
+        for index in accents.indices where pixels[index * 4 + 3] >= 208 {
+            if color(at: index * 4).distance(to: plate) >= upper + 0.045 {
+                accents[index] = .candidate
+            }
+        }
+        let bounds = CGRect(x: minX, y: minY, width: width, height: height)
+        let hasEdgeDetails = markEdgeDetails(in: &accents, side: side, bounds: bounds)
+
         for y in 0..<side {
             for x in 0..<side {
                 let i = offset(x, y)
@@ -152,14 +230,71 @@ struct TileIconArtwork {
                 let dy = Double(min(y - minY, maxY - y)) / Double(height)
                 let edgeWeight = smooth((min(dx, dy) - 0.025) / 0.15)
                 let colorWeight = smooth((color(at: i).distance(to: plate) - lower) / (upper - lower))
-                let weight = edgeWeight * colorWeight
+                let protected = hasEdgeDetails && pixels[i + 3] >= 128
+                    && containsDetail(in: accents, at: i / 4, side: side)
+                let weight = protected ? 1 : edgeWeight * colorWeight
                 for channel in 0..<4 {
                     pixels[i + channel] = UInt8((Double(pixels[i + channel]) * weight).rounded())
                 }
             }
         }
         guard let image = context.makeImage() else { return nil }
-        return Self(color: plate, foreground: NSImage(cgImage: image, size: NSSize(width: side, height: side)))
+        return Self(color: plate, foreground: NSImage(cgImage: image, size: NSSize(width: side, height: side)),
+                    hasEdgeDetails: hasEdgeDetails)
+    }
+
+    private static func markEdgeDetails(in accents: inout [AccentPixel], side: Int, bounds: CGRect) -> Bool {
+        var found = false
+        var component: [Int] = []
+        for start in accents.indices where accents[start] == .candidate {
+            component.removeAll(keepingCapacity: true)
+            component.append(start)
+            accents[start] = .visited
+            var cursor = 0
+            var left = start % side, right = left
+            var bottom = start / side, top = bottom
+            while cursor < component.count {
+                let index = component[cursor]
+                cursor += 1
+                let x = index % side, y = index / side
+                left = min(left, x)
+                right = max(right, x)
+                bottom = min(bottom, y)
+                top = max(top, y)
+                for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                    guard (0..<side).contains(nx), (0..<side).contains(ny) else { continue }
+                    let neighbor = ny * side + nx
+                    guard accents[neighbor] == .candidate else { continue }
+                    accents[neighbor] = .visited
+                    component.append(neighbor)
+                }
+            }
+            // A small accent can be a badge. Wide bands and continuous rims still blend.
+            let nearEdge = min(CGFloat(left) - bounds.minX, bounds.maxX - CGFloat(right)) < bounds.width * 0.19
+                || min(CGFloat(bottom) - bounds.minY, bounds.maxY - CGFloat(top)) < bounds.height * 0.19
+            if nearEdge, component.count >= 8, CGFloat(right - left) <= bounds.width * 0.44,
+               CGFloat(top - bottom) <= bounds.height * 0.44 {
+                for index in component { accents[index] = .detail }
+                found = true
+            }
+        }
+        return found
+    }
+
+    private static func containsDetail(in accents: [AccentPixel], at index: Int, side: Int) -> Bool {
+        if accents[index] == .detail { return true }
+        // The lettering can match the plate color. Fill short gaps enclosed by the badge.
+        let x = index % side, y = index / side
+        func reachesDetail(dx: Int, dy: Int) -> Bool {
+            for step in 1...3 {
+                let nx = x + dx * step, ny = y + dy * step
+                guard (0..<side).contains(nx), (0..<side).contains(ny) else { return false }
+                if accents[ny * side + nx] == .detail { return true }
+            }
+            return false
+        }
+        return (reachesDetail(dx: -1, dy: 0) && reachesDetail(dx: 1, dy: 0))
+            || (reachesDetail(dx: 0, dy: -1) && reachesDetail(dx: 0, dy: 1))
     }
 
     private static func smooth(_ value: Double) -> Double {

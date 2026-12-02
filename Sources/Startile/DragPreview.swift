@@ -8,6 +8,7 @@ final class TileDragPreview {
     struct InsertionPreview {
         let groupID: UUID
         let insertion: TileInsertion
+        var cell: TileCell? = nil
         let tileID: String
         let sourceGroup: UUID?
         let entryPoint: CGPoint
@@ -19,6 +20,85 @@ final class TileDragPreview {
         let source: UUID
         let target: UUID
         let placements: [UUID: GroupPlacement]
+    }
+
+    struct FolderTarget: Equatable {
+        let groupID: UUID
+        let tileID: String
+    }
+
+    private(set) var destinationFolder: FolderTarget?
+    private(set) var incomingItem: String?
+    var destinationInsertion: Int?
+    var folderScrollDirection = 0
+    @ObservationIgnored var destinationGridFrame: CGRect = .zero
+    @ObservationIgnored var destinationPanelFrame: CGRect = .zero
+    @ObservationIgnored var destinationColumns: FolderPanelLayout?
+    @ObservationIgnored var destinationItems: [String] = []
+    @ObservationIgnored var enteredDestination = false
+    @ObservationIgnored private var folderExitTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var pointer = CGPoint.zero
+
+    func watchFolderExit(outside: Bool, action: @escaping @MainActor () -> Void) {
+        if !outside {
+            folderExitTask?.cancel()
+            folderExitTask = nil
+            return
+        }
+        guard folderExitTask == nil else { return }
+        folderExitTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            guard let self, self.active else { return }
+            self.folderExitTask = nil
+            action()
+        }
+    }
+
+    func clearDestination() {
+        destinationFolder = nil
+        incomingItem = nil
+        destinationInsertion = nil
+        folderScrollDirection = 0
+        destinationGridFrame = .zero
+        destinationPanelFrame = .zero
+        destinationColumns = nil
+        destinationItems = []
+        enteredDestination = false
+        hoverFolder(nil)
+    }
+
+    private(set) var armedFolder: FolderTarget?
+    private(set) var receivingFolder: FolderTarget?
+    @ObservationIgnored private var hoveredFolder: FolderTarget?
+    @ObservationIgnored private var hoverTask: Task<Void, Never>?
+    @ObservationIgnored private var receiptTask: Task<Void, Never>?
+
+    struct FolderReorder {
+        let source: String
+        let order: [String]
+        let point: CGPoint
+        let destination: CGRect?
+    }
+
+    var folderReorder: FolderReorder?
+    @ObservationIgnored var folderGridFrame: CGRect = .zero
+
+    func reorderFolderPreview(source: String, items: [String], layout: FolderPanelLayout, at point: CGPoint,
+                              final: Bool = false) {
+        let previous = folderReorder
+        if !final, let previous, hypot(previous.point.x - point.x, previous.point.y - point.y) < 5 { return }
+        let order = previous?.order ?? items
+        guard let from = order.firstIndex(of: source),
+              let destination = layout.nearestSlot(to: point, in: folderGridFrame, count: order.count) else { return }
+        var next = order
+        if destination != from {
+            next.remove(at: from)
+            next.insert(source, at: destination)
+        }
+        if previous == nil || next != order {
+            folderReorder = FolderReorder(source: source, order: next, point: point,
+                                          destination: layout.slotFrame(destination, in: folderGridFrame))
+        }
     }
 
     var insertionPreview: InsertionPreview?
@@ -37,31 +117,76 @@ final class TileDragPreview {
     @ObservationIgnored private var ghostSize = CGSize(width: 54, height: 54)
     @ObservationIgnored private(set) var ghostCenter = CGPoint.zero
 
-    func begin(at start: CGPoint, sourceFrame: CGRect?, icon: NSImage?, outline: Bool = false) {
+    func begin(at start: CGPoint, sourceFrame: CGRect?, icon: NSImage?, outline: Bool = false,
+               snapshot: (() -> NSImage?)? = nil) {
         guard !active else { return }
         active = true
         let source = sourceFrame ?? CGRect(x: start.x - 27, y: start.y - 27, width: 54, height: 54)
         grabOffset = CGPoint(x: source.midX - start.x, y: source.midY - start.y)
         ghostSize = source.size
-        surface?.begin(icon: icon, size: ghostSize, outline: outline)
+        let full = snapshot?()
+        surface?.begin(icon: full ?? icon, size: ghostSize, outline: outline, fullArtwork: full != nil)
     }
 
     func follow(_ pointer: CGPoint) {
+        self.pointer = pointer
         ghostCenter = CGPoint(x: pointer.x + grabOffset.x, y: pointer.y + grabOffset.y)
         surface?.move(to: ghostCenter)
+    }
+
+    func attract(to frame: CGRect?) {
+        guard let frame else { surface?.move(to: ghostCenter); return }
+        let dx = frame.midX - ghostCenter.x, dy = frame.midY - ghostCenter.y
+        let distance = hypot(dx, dy)
+        let reach = min(62, max(26, min(frame.width, frame.height) * 0.72))
+        let pull = min(0.32, max(0, 1 - distance / reach) * 0.42)
+        surface?.move(to: CGPoint(x: ghostCenter.x + dx * pull, y: ghostCenter.y + dy * pull))
     }
 
     func highlight(_ frame: CGRect?) {
         surface?.highlight(frame)
     }
 
-    func finish(at frame: CGRect? = nil, folding: Bool = false, animate: Bool = false) {
+    func hoverFolder(_ target: FolderTarget?, item: String? = nil) {
+        guard hoveredFolder != target else { return }
+        hoverTask?.cancel()
+        hoveredFolder = target
+        armedFolder = nil
+        if let target {
+            hoverTask = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+                guard let self, self.active, self.hoveredFolder == target else { return }
+                self.armedFolder = target
+                guard let item else { return }
+                do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
+                guard self.active, self.hoveredFolder == target else { return }
+                self.incomingItem = item
+                self.destinationFolder = target
+                self.surface?.highlight(nil)
+            }
+        }
+    }
+
+    func receiveInFolder(_ target: FolderTarget) {
+        receiptTask?.cancel()
+        receivingFolder = target
+        receiptTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(275)) } catch { return }
+            self?.receivingFolder = nil
+        }
+    }
+
+    func finish(at frame: CGRect? = nil, folding: Bool = false, animate: Bool = false, bouncing: Bool = false) {
+        watchFolderExit(outside: false) {}
+        clearDestination()
         showsFolderBoard = false
+        folderReorder = nil
         insertionPreview = nil
         groupPreview = nil
         active = false
+        hoverFolder(nil)
         surface?.highlight(nil)
-        if let frame, animate { surface?.settle(at: frame, folding: folding) }
+        if let frame, animate { surface?.settle(at: frame, folding: folding, bouncing: bouncing) }
         else { surface?.clear() }
     }
 
@@ -123,7 +248,7 @@ final class DragSurface: NSView {
     required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func begin(icon: NSImage?, size: CGSize, outline: Bool) {
+    func begin(icon: NSImage?, size: CGSize, outline: Bool, fullArtwork: Bool) {
         animationID = UUID()
         card.removeAllAnimations()
         withoutImplicitAnimations {
@@ -132,14 +257,15 @@ final class DragSurface: NSView {
             card.opacity = 1
             card.transform = CATransform3DIdentity
             card.bounds = CGRect(origin: .zero, size: size)
-            card.backgroundColor = outline ? accent.withAlphaComponent(0.11).cgColor
+            card.backgroundColor = fullArtwork ? NSColor.clear.cgColor : outline ? accent.withAlphaComponent(0.11).cgColor
                 : NSColor.windowBackgroundColor.withAlphaComponent(0.93).cgColor
-            card.borderWidth = outline ? 2 : 1
+            card.borderWidth = fullArtwork ? 0 : outline ? 2 : 1
             card.borderColor = accent.withAlphaComponent(outline ? 0.8 : 0.30).cgColor
             card.shadowOpacity = outline ? 0 : 0.32
             let iconSide = max(6, min(46, min(size.width, size.height) * 0.67))
-            image.frame = CGRect(x: (size.width - iconSide) / 2, y: (size.height - iconSide) / 2,
-                                 width: iconSide, height: iconSide)
+            image.frame = fullArtwork ? card.bounds
+                : CGRect(x: (size.width - iconSide) / 2, y: (size.height - iconSide) / 2,
+                         width: iconSide, height: iconSide)
             image.contentsScale = window?.backingScaleFactor ?? 2
             image.contents = icon?.cgImage(forProposedRect: nil, context: nil, hints: nil)
         }
@@ -167,35 +293,37 @@ final class DragSurface: NSView {
         }
     }
 
-    func settle(at frame: CGRect, folding: Bool) {
+    func settle(at frame: CGRect, folding: Bool, bouncing: Bool) {
         let start = card.position
         let end = layerPoint(CGPoint(x: frame.midX, y: frame.midY))
-        let duration = folding ? 0.25 : 0.19
+        let duration = folding ? 0.28 : bouncing ? 0.32 : 0.19
         let id = UUID()
         animationID = id
         let position = CAKeyframeAnimation(keyPath: "position")
-        if folding {
-            let path = CGMutablePath()
-            path.move(to: start)
-            path.addQuadCurve(to: end, control: CGPoint(x: (start.x + end.x) / 2, y: max(start.y, end.y) + 20))
-            position.path = path
-            position.calculationMode = .paced
+        if bouncing {
+            position.values = [NSValue(point: start),
+                               NSValue(point: CGPoint(x: end.x + (end.x - start.x) * 0.07,
+                                                      y: end.y + (end.y - start.y) * 0.07)),
+                               NSValue(point: end)]
+            position.keyTimes = [0, 0.72, 1]
         } else {
             position.values = [NSValue(point: start), NSValue(point: end)]
         }
         let shrink = CABasicAnimation(keyPath: "transform")
         shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
-        let x = folding ? 0.14 : max(0.35, min(1.4, frame.width / max(1, card.bounds.width)))
-        let y = folding ? 0.14 : max(0.35, min(1.4, frame.height / max(1, card.bounds.height)))
+        let x = folding ? 0.08 : max(0.35, min(1.4, frame.width / max(1, card.bounds.width)))
+        let y = folding ? 0.08 : max(0.35, min(1.4, frame.height / max(1, card.bounds.height)))
         shrink.toValue = NSValue(caTransform3D: CATransform3DMakeScale(x, y, 1))
         let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [1, 0.9, 0]
-        fade.keyTimes = [0, 0.65, 1]
+        fade.values = folding ? [1, 0.88, 0] : [1, 0.75, 0]
+        fade.keyTimes = folding ? [0, 0.72, 1] : [0, 0.65, 1]
         for animation in [position, shrink, fade] { animation.duration = duration }
         let motion = CAAnimationGroup()
         motion.animations = [position, shrink, fade]
         motion.duration = duration
-        motion.timingFunction = CAMediaTimingFunction(controlPoints: 0.20, 0.66, 0.30, 1)
+        motion.timingFunction = folding
+            ? CAMediaTimingFunction(controlPoints: 0.52, 0.04, 0.79, 0.75)
+            : CAMediaTimingFunction(controlPoints: 0.20, 0.66, 0.30, 1)
         withoutImplicitAnimations {
             card.position = end
             card.opacity = 0

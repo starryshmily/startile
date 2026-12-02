@@ -56,7 +56,8 @@ struct DisplayPreferencesTests {
         var options = try JSONDecoder().decode(BoardOptions.self, from: data)
         #expect(!options.appIconColorEnabled)
         #expect(options.customTileCornerRadius == nil)
-        #expect(options.tileCornerRadius(shortSide: 100) == 22)
+        #expect(options.tileCornerRadius(shortSide: 42) == 9)
+        #expect(options.tileCornerRadius(shortSide: 100) == 9)
         options.appIconColorEnabled = true
         options.tileCornerRadius = 30
         #expect(options.tileCornerRadius(shortSide: 42) == 21)
@@ -99,6 +100,7 @@ struct DisplayPreferencesTests {
         let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
         let rep = NSBitmapImageRep(cgImage: bitmap)
         #expect(artwork.color.green > 0.8)
+        #expect(!artwork.hasEdgeDetails)
         #expect(rep.colorAt(x: 35, y: 80)?.alphaComponent == 0)
         #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 1)
         let unplated = NSImage(size: size, flipped: false) { _ in
@@ -107,6 +109,76 @@ struct DisplayPreferencesTests {
             return true
         }
         #expect(TileIconArtwork.make(unplated)?.foreground == nil)
+    }
+
+    @Test func tileArtworkKeepsBadgeAndPlateColoredLetteringAtAllFourCorners() throws {
+        let size = CGSize(width: 160, height: 160)
+        let corners = [CGPoint(x: 12, y: 12), CGPoint(x: 126, y: 12),
+                       CGPoint(x: 12, y: 126), CGPoint(x: 126, y: 126)]
+        let icon = NSImage(size: size, flipped: false) { rect in
+            NSColor.white.setFill()
+            rect.insetBy(dx: 8, dy: 8).fill()
+            for point in corners {
+                NSColor(srgbRed: 0, green: 0.3, blue: 0.9, alpha: 1).setFill()
+                CGRect(origin: point, size: CGSize(width: 22, height: 22)).fill()
+                NSColor.white.setFill()
+                CGRect(x: point.x + 10, y: point.y + 5, width: 2, height: 12).fill()
+            }
+            return true
+        }
+        let artwork = try #require(TileIconArtwork.make(icon))
+        #expect(artwork.hasEdgeDetails)
+        let glyph = try #require(artwork.foreground)
+        let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        for point in corners {
+            #expect(rep.colorAt(x: Int(point.x) + 2, y: Int(point.y) + 8)?.alphaComponent == 1)
+            #expect(rep.colorAt(x: Int(point.x) + 10, y: Int(point.y) + 8)?.alphaComponent == 1)
+        }
+        #expect(rep.colorAt(x: 40, y: 17)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 0)
+    }
+
+    @Test func folderPreviewTrimsPaddingWithoutLosingAsymmetricEdgeArtwork() throws {
+        let icon = NSImage(size: CGSize(width: 192, height: 192), flipped: false) { _ in
+            NSColor.blue.setFill()
+            CGRect(x: 25, y: 60, width: 130, height: 98).fill()
+            NSColor.red.setFill()
+            CGRect(x: 18, y: 150, width: 9, height: 9).fill()
+            return true
+        }
+        let preview = AppIcon.croppedForFolderPreview(icon)
+        #expect(preview.size == CGSize(width: 141, height: 103))
+        let bitmap = try #require(preview.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        let badge = try #require(rep.colorAt(x: 5, y: 5)?.usingColorSpace(.sRGB))
+        #expect(badge.redComponent > 0.9)
+        #expect(badge.alphaComponent == 1)
+    }
+
+    @Test func folderPreviewPreservesNativeCornersAndRecognizesRoundedSquare() throws {
+        let size = CGSize(width: 192, height: 192)
+        let square = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 16, dy: 16), xRadius: 32, yRadius: 32).fill()
+            NSColor.red.setFill()
+            CGRect(x: 89, y: 89, width: 14, height: 14).fill()
+            return true
+        }
+        let circle = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 16, dy: 16)).fill()
+            return true
+        }
+        let squared = AppIcon.croppedForFolderPreview(square)
+        let squareRep = NSBitmapImageRep(cgImage: try #require(squared.cgImage(forProposedRect: nil, context: nil, hints: nil)))
+        #expect(squareRep.colorAt(x: 0, y: 0)?.alphaComponent == 0)
+        #expect(AppIcon.previewCornerRatio(squared) != nil)
+        #expect((squareRep.colorAt(x: 80, y: 80)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.9)
+        let circular = AppIcon.croppedForFolderPreview(circle)
+        let circleRep = NSBitmapImageRep(cgImage: try #require(circular.cgImage(forProposedRect: nil, context: nil, hints: nil)))
+        #expect(circleRep.colorAt(x: 0, y: 0)?.alphaComponent == 0)
+        #expect(AppIcon.previewCornerRatio(circular) == nil)
     }
 
     @Test func keyboardRecorderUsesPhysicalKeyAndCarbonModifiers() throws {

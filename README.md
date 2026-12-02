@@ -25,7 +25,7 @@
 
 1. 在 [GitHub Releases](https://github.com/starryshmily/startile/releases/latest) 下载最新版 ZIP。系统要求 **macOS 26 或更新版本**，安装包包含 Apple 芯片与 Intel 两种架构。
 2. 解压后，将 `Startile.app` 拖入「应用程序」，双击打开。
-3. 右键点击面板空白处，选择「打开 Startile 设置」。版本信息、反馈、检查更新和支持方式位于「关于」。
+3. 右键点击面板空白处，选择「打开 Startile 设置」。帮助、反馈、检查更新和支持方式位于「关于」，版本号显示在该页底部。
 
 公开发行包使用临时签名，未做 Apple 公证。若 macOS 拦截打开，可在「系统设置 → 隐私与安全性」查看系统提供的打开选项。
 

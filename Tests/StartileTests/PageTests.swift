@@ -4,6 +4,59 @@ import Testing
 
 @MainActor
 struct PageTests {
+    @Test func disablingAutoAlignmentKeepsGroupFramesAndCurrentTilePositions() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        let options = BoardOptions(columns: 1)
+        board.addGroup(tiles: [BoardTile(id: "a", size: .small), BoardTile(id: "b", size: .small)])
+        board.addGroup(tiles: [BoardTile(id: "c")])
+        let group = try #require(board.groups.first?.id)
+        board.setAutoAlignApps(false)
+        #expect(board.placeTile("a", from: group, in: group, at: TileCell(x: 4, y: 3)))
+        board.setAutoAlignApps(true)
+
+        let before = board.placements(options: options)
+        board.setAutoAlignApps(false)
+        let after = board.placements(options: options)
+        #expect(after.map(\.frame) == before.map(\.frame))
+        #expect(after.flatMap(\.tiles).map(\.id) == before.flatMap(\.tiles).map(\.id))
+        #expect(after.flatMap(\.tiles).map(\.cell) == before.flatMap(\.tiles).map(\.cell))
+    }
+
+    @Test func freePlacementIsPerPageAndRestoresTheSamePreviewOnDrop() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        let options = BoardOptions()
+        board.addGroup(tiles: [BoardTile(id: "a", size: .small), BoardTile(id: "b", size: .small)])
+        let group = try #require(board.groups.first?.id)
+        #expect(board.autoAlignApps)
+        board.setAutoAlignApps(false)
+        let slot = TileCell(x: 4, y: 3)
+        let preview = try #require(board.previewInsertion("a", from: group, fromFolder: nil, in: group,
+            at: slot, insertion: .end, options: options)?.first)
+        #expect(preview.tiles.first(where: { $0.id == "a" })?.cell == slot)
+        #expect(board.placeTile("a", from: group, in: group, at: slot))
+        let placement = try #require(board.placements(options: options).first)
+        #expect(placement.tiles.first(where: { $0.id == "a" })?.cell == slot)
+        #expect(placement.tiles.first(where: { $0.id == "b" })?.cell == TileCell(x: 1, y: 0))
+
+        board.addPage()
+        #expect(board.autoAlignApps)
+        board.selectPage(0)
+        #expect(!board.autoAlignApps)
+        #expect(!TileBoard(defaults: defaults).autoAlignApps)
+        board.toggleLock()
+        board.setAutoAlignApps(true)
+        #expect(!board.autoAlignApps)
+        board.toggleLock()
+        board.setAutoAlignApps(true)
+        #expect(board.placements(options: options).first?.tiles.first(where: { $0.id == "a" })?.cell == TileCell(x: 1, y: 0))
+    }
+
     @Test func pagesAreSeparateAndLockSurvivesBackup() throws {
         let suite = "StartileTests.\(UUID())"
         let prefs = try #require(UserDefaults(suiteName: suite))

@@ -215,6 +215,19 @@ extension TileBoardTests {
         #expect(board.groups[1].tiles.first?.size == .wide)
     }
 
+    @Test func foldersAcceptDropsCloserToTheEdgeThanAppTiles() throws {
+        let group = TileGroup(name: "拖放", width: 4, tiles: [
+            BoardTile(id: "folder", folder: TileFolder()),
+            BoardTile(id: "app")
+        ])
+        let placement = GroupPlacement(group: group, tileGap: 8)
+        let folder = placement.frame(for: try #require(placement.tiles.first))
+        let app = placement.frame(for: try #require(placement.tiles.last))
+        #expect(placement.tileForMerge(at: CGPoint(x: folder.minX + 10, y: folder.midY))?.id == "folder")
+        #expect(placement.tileForMerge(at: CGPoint(x: app.minX + 10, y: app.midY)) == nil)
+        #expect(placement.insertionSeam(at: CGPoint(x: folder.maxX + 4, y: folder.midY), excluding: "other") == "app")
+    }
+
     @Test func mergeHitUsesTileCenterAndPlacementCacheFollowsChanges() throws {
         let suite = "StartileTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

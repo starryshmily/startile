@@ -10,6 +10,17 @@ struct AppLibraryTests {
                 category: nil, installedAt: installed)
     }
 
+    @Test func bulkDirectoryTimestampDoesNotMakeOlderAppsRecent() {
+        let now = Date(timeIntervalSince1970: 600_000)
+        let old = now.addingTimeInterval(-7 * 86_400)
+        var apps = (0..<9).map { item(String($0), installed: now.addingTimeInterval(Double($0))) }
+        apps.append(item("separate", installed: now.addingTimeInterval(120)))
+        AppScanner.normalizeBulkDirectoryDates(&apps) { app in app.id == "8" ? now : old }
+        #expect(apps.prefix(8).allSatisfy { $0.installedAt == old })
+        #expect(apps[8].installedAt == now)
+        #expect(apps[9].installedAt == now.addingTimeInterval(120))
+    }
+
     @Test func recentModesRespectMidnightPerItemExpiryAndFiveItemCap() throws {
         let suite = "StartileTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct AboutView: View {
+    let openHelp: () -> Void
     @State private var update: UpdateStatus = .idle
     @State private var checkTask: Task<Void, Never>?
 
@@ -14,14 +15,19 @@ struct AboutView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Startile").font(.system(size: 29, weight: .bold))
-                Text("版本 \(ReleaseInfo.version) · macOS 磁贴启动器")
+                Text("macOS 磁贴启动器")
                     .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
 
-        Section("反馈与更新") {
+        Section("帮助与更新") {
+            LabeledContent {
+                Button("打开帮助…", action: openHelp)
+            } label: {
+                Label("使用指南", systemImage: "questionmark.circle")
+            }
             LabeledContent {
                 Link("反馈与建议…", destination: ReleaseInfo.feedback)
             } label: {

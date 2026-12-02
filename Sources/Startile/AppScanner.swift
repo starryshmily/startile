@@ -61,7 +61,29 @@ enum AppScanner {
             }
         }
 
+        normalizeBulkDirectoryDates(&result) { item in
+            (try? item.url.resourceValues(forKeys: [.creationDateKey]))?.creationDate
+        }
         return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    // A directory migration can stamp many existing apps with the same date-added minute.
+    static func normalizeBulkDirectoryDates(_ items: inout [AppItem], creationDate: (AppItem) -> Date?) {
+        let dated = items.indices.compactMap { index -> (Int, Int)? in
+            items[index].installedAt.map { (index, Int(floor($0.timeIntervalSince1970 / 60))) }
+        }
+        let buckets = Dictionary(grouping: dated, by: { $0.1 })
+        for bucket in buckets.values where bucket.count >= 8 {
+            let creations = bucket.map { (index: $0.0, date: creationDate(items[$0.0])) }
+            let oldCount = creations.count { entry in
+                guard let date = entry.date, let added = items[entry.index].installedAt else { return false }
+                return added.timeIntervalSince(date) >= 86_400
+            }
+            guard oldCount >= bucket.count / 2 else { continue }
+            for entry in creations {
+                items[entry.index].installedAt = entry.date ?? items[entry.index].installedAt
+            }
+        }
     }
 
     /// The app a found item stands for: an .app bundle itself, or one a Finder alias or

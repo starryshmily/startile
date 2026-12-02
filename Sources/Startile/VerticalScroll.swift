@@ -3,7 +3,9 @@ import SwiftUI
 /// An overlay scrollbar whose visibility follows this scroll view rather than
 /// the system-wide "Always show scroll bars" setting.
 struct VerticalScroll<Content: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var proximityWidth: CGFloat = 17
+    var edgeScroll: Int = 0
     @ViewBuilder let content: () -> Content
     @State private var position = ScrollPosition()
     @State private var metrics = ScrollMetrics()
@@ -12,6 +14,7 @@ struct VerticalScroll<Content: View>: View {
     @State private var scrolling = false
     @State private var dragStart: CGFloat?
     @State private var hideTask: Task<Void, Never>?
+    @State private var hideDeadline = ContinuousClock.now
 
     var body: some View {
         ScrollView(.vertical) {
@@ -41,8 +44,17 @@ struct VerticalScroll<Content: View>: View {
             .overlay(alignment: .trailing) {
                 if metrics.range > 1 { scrollbar }
             }
+            .task(id: edgeScroll) {
+                guard edgeScroll != 0 else { return }
+                while !Task.isCancelled {
+                    let next = min(metrics.range, max(0, metrics.offset + CGFloat(edgeScroll) * 14))
+                    if next != metrics.offset { position.scrollTo(y: next) }
+                    do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
+                }
+            }
             .onDisappear {
                 hideTask?.cancel()
+                hideTask = nil
                 hovered = false
                 scrolling = false
                 dragStart = nil
@@ -73,7 +85,7 @@ struct VerticalScroll<Content: View>: View {
                         .offset(y: 6 + offset)
                         .opacity(hovered || scrolling || dragStart != nil ? 1 : 0)
                         .allowsHitTesting(hovered || scrolling || dragStart != nil)
-                        .animation(.easeOut(duration: 0.18), value: hovered || scrolling || dragStart != nil)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovered || scrolling || dragStart != nil)
                         .accessibilityHidden(true)
                 }
         }
@@ -82,12 +94,20 @@ struct VerticalScroll<Content: View>: View {
     }
 
     private func showDuringScroll() {
+        hideDeadline = ContinuousClock.now + .milliseconds(850)
+        guard hideTask == nil else { return }
         scrolling = true
-        hideTask?.cancel()
         hideTask = Task {
-            do { try await Task.sleep(for: .milliseconds(850)) }
-            catch { return }
-            scrolling = false
+            while !Task.isCancelled {
+                let deadline = hideDeadline
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return }
+                if hideDeadline == deadline {
+                    scrolling = false
+                    hideTask = nil
+                    return
+                }
+            }
         }
     }
 }
