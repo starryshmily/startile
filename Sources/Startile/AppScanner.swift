@@ -36,7 +36,6 @@ enum AppScanner {
 
     static func scan() -> [AppItem] {
         let fm = FileManager.default
-        let ownID = Bundle.main.bundleIdentifier
         var seen = Set<String>()
         var result: [AppItem] = []
 
@@ -54,7 +53,6 @@ enum AppScanner {
                 }
                 guard let target = appURL(url) else { continue }
                 guard let item = makeItem(at: target) else { continue }
-                if item.bundleID != nil, item.bundleID == ownID { continue }
                 if seen.insert(item.id).inserted {
                     result.append(item)
                 }

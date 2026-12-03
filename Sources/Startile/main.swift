@@ -103,12 +103,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.fitWindow()
             }
         }
-        if !UserDefaults.standard.bool(forKey: "startile.launched") {
-            UserDefaults.standard.set(true, forKey: "startile.launched")
-            show()
-        } else {
-            state.scan()
-        }
+        show()
     }
 
     private func recordShortcut(_ event: NSEvent) -> Bool {

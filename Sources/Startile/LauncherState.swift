@@ -407,6 +407,10 @@ final class LauncherState {
     }
 
     func launch(_ app: AppItem) {
+        if let ownID = Bundle.main.bundleIdentifier, app.bundleID == ownID {
+            focusRequest = UUID()
+            return
+        }
         let config = NSWorkspace.OpenConfiguration()
         NSWorkspace.shared.openApplication(at: app.url, configuration: config) { [weak self] _, error in
             if let error {
