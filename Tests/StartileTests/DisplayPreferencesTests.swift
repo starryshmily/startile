@@ -139,6 +139,28 @@ struct DisplayPreferencesTests {
         #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 0)
     }
 
+    @Test func circularGradientRemovesNeutralBackingAndRim() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 9, dy: 9), xRadius: 27, yRadius: 27).fill()
+            let disk = NSBezierPath(ovalIn: rect.insetBy(dx: 20, dy: 20))
+            NSGradient(starting: NSColor(srgbRed: 0.92, green: 0.45, blue: 0.73, alpha: 1),
+                       ending: NSColor(srgbRed: 0.57, green: 0.46, blue: 0.94, alpha: 1))?.draw(in: disk, angle: 90)
+            NSColor.white.setFill()
+            CGRect(x: 56, y: 62, width: 48, height: 36).fill()
+            return true
+        }
+        let artwork = try #require(TileIconArtwork.make(icon))
+        let glyph = try #require(artwork.foreground)
+        let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect(artwork.color.blue > 0.65)
+        #expect(!artwork.hasEdgeDetails)
+        #expect(rep.colorAt(x: 18, y: 80)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 80, y: 32)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 1)
+    }
+
     @Test func folderPreviewTrimsPaddingWithoutLosingAsymmetricEdgeArtwork() throws {
         let icon = NSImage(size: CGSize(width: 192, height: 192), flipped: false) { _ in
             NSColor.blue.setFill()

@@ -78,7 +78,7 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .onChange(of: selection) { _, category in
-            if category != .activation { state.recordingShortcut = false }
+            if category != .activation { state.recordingShortcut = nil }
             if category != .privacy { state.library.deepRevealed = false }
             if category != .appearance { showsHeightEditor = false }
         }
@@ -86,9 +86,9 @@ struct SettingsView: View {
             if !editing { showsHeightEditor = false }
         }
         .onChange(of: state.shortcutEnabled) { _, enabled in
-            if !enabled { state.recordingShortcut = false }
+            if !enabled, state.recordingShortcut == .panel { state.recordingShortcut = nil }
         }
-        .onDisappear { state.recordingShortcut = false }
+        .onDisappear { state.recordingShortcut = nil }
         .frame(minWidth: 570, minHeight: 450)
         .alert("替换当前磁贴布局？", isPresented: Binding(get: { pendingImport != nil }, set: {
             if !$0 { pendingImport = nil }
@@ -257,12 +257,12 @@ struct SettingsView: View {
                     if state.shortcutEnabled {
                         LabeledContent("唤起快捷键") {
                             HStack(spacing: 8) {
-                                if state.recordingShortcut {
+                                if state.recordingShortcut == .panel {
                                     Text(state.shortcutRecordingHint)
                                         .foregroundStyle(.secondary)
-                                    Button("取消") { state.recordingShortcut = false }
+                                    Button("取消") { state.recordingShortcut = nil }
                                 } else {
-                                    Button(state.shortcut.display) { state.recordingShortcut = true }
+                                    Button(state.shortcut.display) { state.recordingShortcut = .panel }
                                         .help("点击后按下要录入的组合键")
                                         .accessibilityLabel("录入快捷键")
                                     SettingResetButton(title: "唤起快捷键") { state.shortcut = .standard }
@@ -273,6 +273,23 @@ struct SettingsView: View {
                         if state.shortcutInUse {
                             Text("快捷键已被其他应用占用。").foregroundStyle(.secondary)
                         }
+                    }
+                    LabeledContent("搜索应用快捷键") {
+                        HStack(spacing: 8) {
+                            if state.recordingShortcut == .search {
+                                Text(state.shortcutRecordingHint).foregroundStyle(.secondary)
+                                Button("取消") { state.recordingShortcut = nil }
+                            } else {
+                                Button(state.searchShortcut?.display ?? "录入快捷键…") { state.recordingShortcut = .search }
+                                    .help("从任意应用打开 Startile 并聚焦搜索框")
+                                    .accessibilityLabel("录入搜索应用快捷键")
+                                SettingResetButton(title: "搜索应用快捷键") { state.searchShortcut = nil }
+                                    .disabled(state.searchShortcut == nil)
+                            }
+                        }
+                    }
+                    if state.searchShortcutInUse {
+                        Text("搜索应用快捷键已被占用，请换一个组合。").foregroundStyle(.secondary)
                     }
                 }
             case .files:

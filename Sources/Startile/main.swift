@@ -15,6 +15,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var preferences: NSWindow?
     private var helpWindow: NSWindow?
     private var hotkey: HotKey?
+    private var searchHotkey: HotKey?
     private var outsideClick: Any?
     private var screenObserver: NSObjectProtocol?
     private var appUseObserver: NSObjectProtocol?
@@ -111,13 +112,19 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func recordShortcut(_ event: NSEvent) -> Bool {
-        guard state.recordingShortcut, let preferences, event.window === preferences else { return false }
+        guard let target = state.recordingShortcut, let preferences, event.window === preferences else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if Int(event.keyCode) == kVK_Escape, modifiers.isEmpty {
-            state.recordingShortcut = false
+            state.recordingShortcut = nil
         } else if let shortcut = ShortcutBinding(event: event) {
-            state.shortcut = shortcut
-            state.recordingShortcut = false
+            let other = target == .panel ? state.searchShortcut : state.shortcut
+            if other?.keyCode == shortcut.keyCode && other?.modifiers == shortcut.modifiers {
+                state.shortcutRecordingHint = "与另一项快捷键重复，请换一个"
+            } else {
+                if target == .panel { state.shortcut = shortcut }
+                else { state.searchShortcut = shortcut }
+                state.recordingShortcut = nil
+            }
         } else {
             state.shortcutRecordingHint = "请加修饰键，或按 F 键"
         }
@@ -187,10 +194,19 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         cornerWatcher.region = state.region
         cornerWatcher.corner = state.corner
         hotkey = nil
-        if state.shortcutEnabled && !state.recordingShortcut {
+        searchHotkey = nil
+        let recording = state.recordingShortcut != nil
+        if state.shortcutEnabled && !recording {
             hotkey = HotKey(keyCode: state.shortcut.keyCode, modifiers: state.shortcut.modifiers) { [weak self] in self?.toggle() }
         }
-        state.shortcutInUse = state.shortcutEnabled && !state.recordingShortcut && hotkey == nil
+        state.shortcutInUse = state.shortcutEnabled && !recording && hotkey == nil
+        if !recording, let shortcut = state.searchShortcut {
+            searchHotkey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) { [weak self] in
+                guard let self, NSApp.modalWindow == nil else { return }
+                self.show(focusSearch: true)
+            }
+        }
+        state.searchShortcutInUse = state.searchShortcut != nil && !recording && searchHotkey == nil
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -245,11 +261,12 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
-    private func show() {
+    private func show(focusSearch: Bool = false) {
         state.scan()
         if wantsPanel {
             NSApp.activate()
             panel.makeKeyAndOrderFront(nil)
+            if focusSearch { state.focusRequest = UUID() }
             return
         }
         let comingFromHidden = !panel.isVisible
@@ -331,7 +348,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let window = notification.object as? NSWindow, window === preferences {
             saveHeightPreview()
             state.library.deepRevealed = false
-            state.recordingShortcut = false
+            state.recordingShortcut = nil
         }
     }
 

@@ -190,6 +190,11 @@ struct TileIconArtwork {
         let width = maxX - minX, height = maxY - minY
         guard width >= side / 2, height >= side / 2 else { return nil }
 
+        let bounds = CGRect(x: minX, y: minY, width: width, height: height)
+        if let artwork = removingCircularBackplate(context: context, pixels: pixels, side: side, bounds: bounds) {
+            return artwork
+        }
+
         // Inspect both sides, where a rounded backplate is visible behind the central artwork.
         var edgeColors: [AppIconColor] = []
         for fx in [0.10, 0.15, 0.85, 0.90] {
@@ -219,7 +224,6 @@ struct TileIconArtwork {
                 accents[index] = .candidate
             }
         }
-        let bounds = CGRect(x: minX, y: minY, width: width, height: height)
         let hasEdgeDetails = markEdgeDetails(in: &accents, side: side, bounds: bounds)
 
         for y in 0..<side {
@@ -241,6 +245,70 @@ struct TileIconArtwork {
         guard let image = context.makeImage() else { return nil }
         return Self(color: plate, foreground: NSImage(cgImage: image, size: NSSize(width: side, height: side)),
                     hasEdgeDetails: hasEdgeDetails)
+    }
+
+    private static func removingCircularBackplate(context: CGContext, pixels: UnsafeMutablePointer<UInt8>,
+                                                  side: Int, bounds: CGRect) -> Self? {
+        let diameter = min(bounds.width, bounds.height)
+        guard max(bounds.width, bounds.height) <= diameter * 1.10 else { return nil }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let innerRadius = diameter * 0.37
+        func sample(_ x: Int, _ y: Int) -> AppIconColor? {
+            guard (0..<side).contains(x), (0..<side).contains(y) else { return nil }
+            let i = (y * side + x) * 4
+            let alpha = Double(pixels[i + 3])
+            guard alpha >= 225 else { return nil }
+            return AppIconColor(red: Double(pixels[i]) / alpha, green: Double(pixels[i + 1]) / alpha,
+                                blue: Double(pixels[i + 2]) / alpha)
+        }
+        func saturation(_ color: AppIconColor) -> Double {
+            max(color.red, color.green, color.blue) - min(color.red, color.green, color.blue)
+        }
+        func mean(_ a: AppIconColor, _ b: AppIconColor) -> AppIconColor {
+            AppIconColor(red: (a.red + b.red) / 2, green: (a.green + b.green) / 2, blue: (a.blue + b.blue) / 2)
+        }
+        // A colored circular medallion on a neutral or transparent backing.
+        for step in 0..<8 {
+            let angle = Double.pi * Double(step) / 4
+            func onRing(_ radius: CGFloat) -> AppIconColor? {
+                sample(Int((center.x + cos(angle) * radius).rounded()), Int((center.y + sin(angle) * radius).rounded()))
+            }
+            guard let inner = onRing(innerRadius), saturation(inner) >= 0.18 else { return nil }
+            if let outer = onRing(diameter * 0.49), saturation(outer) > 0.13 { return nil }
+        }
+        var weights = [Double](repeating: 0, count: side * side)
+        var kept = 0
+        var outsideAccents = 0
+        for y in Int(bounds.minY)...Int(bounds.maxY) {
+            let dy = Double(y) - center.y
+            let chord = sqrt(max(0, innerRadius * innerRadius - dy * dy))
+            let plate = chord >= 3 ? sample(Int((center.x - chord).rounded()), y).flatMap { left in
+                sample(Int((center.x + chord).rounded()), y).map { mean(left, $0) }
+            } : nil
+            for x in Int(bounds.minX)...Int(bounds.maxX) {
+                let distance = hypot(Double(x) - center.x, dy)
+                guard let color = sample(x, y) else { continue }
+                if distance > diameter * 0.47, saturation(color) > 0.18 { outsideAccents += 1 }
+                guard distance < innerRadius, let plate else { continue }
+                let weight = smooth((color.distance(to: plate) - 0.075) / 0.15)
+                    * smooth((innerRadius - distance) / (diameter * 0.07))
+                weights[y * side + x] = weight
+                if weight > 0.75 { kept += 1 }
+            }
+        }
+        guard outsideAccents < 12, Double(kept) > diameter * diameter * 0.015,
+              Double(kept) < diameter * diameter * 0.38,
+              let left = sample(Int((center.x - innerRadius).rounded()), Int(center.y)),
+              let right = sample(Int((center.x + innerRadius).rounded()), Int(center.y)) else { return nil }
+        for (index, weight) in weights.enumerated() {
+            for channel in 0..<4 {
+                let i = index * 4 + channel
+                pixels[i] = UInt8((Double(pixels[i]) * weight).rounded())
+            }
+        }
+        guard let image = context.makeImage() else { return nil }
+        return Self(color: mean(left, right), foreground: NSImage(cgImage: image, size: NSSize(width: side, height: side)),
+                    hasEdgeDetails: false)
     }
 
     private static func markEdgeDetails(in accents: inout [AccentPixel], side: Int, bounds: CGRect) -> Bool {

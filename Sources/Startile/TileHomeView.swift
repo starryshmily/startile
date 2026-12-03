@@ -137,7 +137,11 @@ struct TileHomeView: View {
                 }
             }
         } message: { Text("此页的群组和磁贴固定项会被删除。") }
-        .onChange(of: state.focusRequest) { _, _ in searchFocused = true }
+        .onChange(of: state.focusRequest) { _, _ in
+            if openedFolder != nil { dismissFolder() }
+            if let id = editingName { commitGroupName(id) }
+            searchFocused = true
+        }
         .onChange(of: searchFocused, initial: true) { _, focused in state.searchIsFocused = focused }
         .onChange(of: state.query) { _, _ in state.resizeWindow?() }
         .onChange(of: state.revealProgress) { _, value in

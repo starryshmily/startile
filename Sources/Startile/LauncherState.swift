@@ -29,10 +29,19 @@ final class LauncherState {
     var region: TriggerRegion { didSet { save(region, "triggerRegion"); configureTrigger?() } }
     var shortcutEnabled: Bool { didSet { defaults.set(shortcutEnabled, forKey: "startile.shortcut"); configureTrigger?() } }
     var shortcutInUse = false
+    var searchShortcutInUse = false
     var shortcut: ShortcutBinding {
         didSet { save(shortcut, "startile.shortcutBinding"); configureTrigger?() }
     }
-    var recordingShortcut = false {
+    var searchShortcut: ShortcutBinding? {
+        didSet {
+            if let searchShortcut { save(searchShortcut, "startile.searchShortcut") }
+            else { defaults.removeObject(forKey: "startile.searchShortcut") }
+            configureTrigger?()
+        }
+    }
+    enum ShortcutTarget: Equatable { case panel, search }
+    var recordingShortcut: ShortcutTarget? {
         didSet {
             shortcutRecordingHint = "请按下快捷键…"
             configureTrigger?()
@@ -128,6 +137,7 @@ final class LauncherState {
         corner = HotCorner(rawValue: d.string(forKey: "hotCorner") ?? "") ?? .bottomLeft
         region = Self.load(TriggerRegion.self, key: "triggerRegion") ?? TriggerRegion()
         shortcut = Self.load(ShortcutBinding.self, key: "startile.shortcutBinding") ?? .standard
+        searchShortcut = Self.load(ShortcutBinding.self, key: "startile.searchShortcut")
         shortcutEnabled = d.object(forKey: "startile.shortcut") as? Bool ?? true
     }
 
