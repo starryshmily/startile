@@ -68,6 +68,24 @@ struct AppLibraryTests {
         #expect(AppLibrary(defaults: defaults).verifyPassword("same"))
     }
 
+    @Test func fuzzySearchMatchesOrderedLettersAndKeepsDirectResultsFirst() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = AppLibrary(defaults: defaults)
+        let apps = [item("Photoshop"), item("Pencil Tool"), item("Captain"), item("PT Notes"), item("PT")]
+        #expect(library.visible(apps, search: " PT ").map(\.id) ==
+                ["PT", "PT Notes", "Captain", "Photoshop", "Pencil Tool"])
+        #expect(library.visible([item("Photoshop")], search: "tps").isEmpty)
+        library.hide("Photoshop", as: .normal)
+        library.hide("PT", as: .deep)
+        #expect(library.visible(apps, search: "pt").map(\.id) ==
+                ["PT Notes", "Captain", "Pencil Tool", "Photoshop"])
+        library.hide("PT Notes", as: .normal)
+        #expect(library.visible(apps, search: "pt").map(\.id) ==
+                ["Captain", "Pencil Tool", "PT Notes", "Photoshop"])
+    }
+
     @Test func tenWrongPasswordsRequireRecoveryAndAnyOneAnswerCanReset() throws {
         let suite = "StartileTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

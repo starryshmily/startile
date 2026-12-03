@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     @Bindable var state: LauncherState
     @State private var pendingImport: URL?
+    @State private var showsHeightEditor = false
     private var selection: Category { state.settingsCategory }
 
     enum Category: String, CaseIterable {
@@ -79,6 +80,10 @@ struct SettingsView: View {
         .onChange(of: selection) { _, category in
             if category != .activation { state.recordingShortcut = false }
             if category != .privacy { state.library.deepRevealed = false }
+            if category != .appearance { showsHeightEditor = false }
+        }
+        .onChange(of: state.panelHeightDraft != nil) { _, editing in
+            if !editing { showsHeightEditor = false }
         }
         .onChange(of: state.shortcutEnabled) { _, enabled in
             if !enabled { state.recordingShortcut = false }
@@ -109,6 +114,15 @@ struct SettingsView: View {
             switch selection {
             case .appearance:
                 Section("背景与窗口") {
+                    LabeledContent("窗口高度") {
+                        Button("调整高度…") {
+                            state.beginHeightPreview?()
+                            showsHeightEditor = state.panelHeightDraft != nil
+                        }
+                        .popover(isPresented: $showsHeightEditor, arrowEdge: .trailing) {
+                            heightEditor
+                        }
+                    }
                     setting("背景材质", $state.background, defaultValue: .frosted) {
                         Picker("背景材质", selection: $state.background) {
                             ForEach(PanelBackground.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -278,7 +292,7 @@ struct SettingsView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if selection == .about {
                 Text("版本 \(ReleaseInfo.version)")
-                    .font(.footnote)
+                    .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
@@ -290,6 +304,43 @@ struct SettingsView: View {
 
     private var lockNote: some View {
         Text("此页面已锁定，请先在页面菜单中解锁。").foregroundStyle(.secondary)
+    }
+
+    private var heightEditor: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("窗口高度").font(.headline)
+            if let draft = state.panelHeightDraft {
+                heightSlider("顶部留白", edge: \.top, range: draft.heightRangeForTop,
+                             defaultValue: min(draft.defaultTop, draft.heightRangeForTop.upperBound),
+                             help: "从显示器可用区域上边缘向下移动面板顶部。")
+                heightSlider("底部留白", edge: \.bottom, range: draft.heightRangeForBottom, defaultValue: 0,
+                             help: "从显示器可用区域下边缘向上移动面板底部。")
+            }
+            HStack {
+                Text("实时预览，关闭设置时保存。").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("完成") { showsHeightEditor = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+    }
+
+    @ViewBuilder
+    private func heightSlider(_ title: String, edge: WritableKeyPath<PanelHeightDraft, Int>,
+                              range: ClosedRange<Int>, defaultValue: Int, help: String) -> some View {
+        if range.upperBound == 0 {
+            LabeledContent(title, value: "0 px").help(help)
+        } else {
+            let value = Binding(get: { state.panelHeightDraft?[keyPath: edge] ?? 0 }, set: {
+                guard let draft = state.panelHeightDraft else { return }
+                let currentRange = edge == \.top ? draft.heightRangeForTop : draft.heightRangeForBottom
+                state.panelHeightDraft?[keyPath: edge] = min(currentRange.upperBound, max(0, $0))
+                state.resizeWindow?()
+            })
+            slider(title, value, range, defaultValue: defaultValue, fine: true, help: help)
+        }
     }
 
     private func switchSetting(_ title: String, _ value: Binding<Bool>, defaultValue: Bool) -> some View {

@@ -4,6 +4,61 @@ import Testing
 
 @MainActor
 struct TileBoardTests {
+    @Test func batchPreviewMatchesCommitAndUndoRestoresBothGroups() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        let folder = BoardTile(id: "startile.folder.batch", folder: TileFolder(apps: ["inside-a", "inside-b"]),
+                               folderSpan: TileSpan(columns: 3, rows: 2))
+        board.addGroup(name: "源", tiles: [BoardTile(id: "app", size: .small), folder])
+        board.addGroup(name: "目标", tiles: [BoardTile(id: "anchor", size: .small)])
+        let source = board.groups[0].id, destination = board.groups[1].id
+        let selection = [TileSelection(groupID: source, id: "app"), TileSelection(groupID: source, id: folder.id)]
+        let options = BoardOptions()
+        let original = board.groups
+        let preview = try #require(board.previewBatch(selection, in: destination, at: nil,
+                                                       insertion: .before("anchor"), options: options))
+        #expect(board.groups == original)
+        #expect(board.placeBatch(selection, in: destination, at: nil, insertion: .before("anchor")))
+        #expect(board.groups[0].tiles.isEmpty)
+        #expect(board.groups[1].tiles.map(\.id) == ["app", folder.id, "anchor"])
+        #expect(board.groups[1].tiles[1].folderSpan == folder.folderSpan)
+        #expect(board.placements(options: options).map { $0.tiles.map(\.cell) } == preview.map { $0.tiles.map(\.cell) })
+        #expect(board.undoLayout())
+        #expect(board.groups == original)
+    }
+
+    @Test func batchFreeDropKeepsOtherTilesInPlaceAndCanUndoFolderMoves() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        let oldFolder = BoardTile(id: "startile.folder.source", folder: TileFolder(apps: ["one", "two", "remaining"]))
+        let newFolder = BoardTile(id: "startile.folder.target", folder: TileFolder(apps: ["a", "anchor"]))
+        board.addGroup(tiles: [oldFolder, newFolder, BoardTile(id: "stay", size: .small)])
+        board.setAutoAlignApps(false)
+        let group = board.groups[0].id
+        let selection = ["one", "two"].map { TileSelection(groupID: group, id: $0, folderID: oldFolder.id) }
+        let target = TileSelection(groupID: group, id: newFolder.id)
+        let original = board.groups
+        #expect(board.placeBatchInFolder(selection, in: target, insertion: .before("anchor")) == newFolder.id)
+        #expect(board.tile(for: target)?.folder?.apps == ["a", "one", "two", "anchor"])
+        #expect(board.groups[0].tiles.contains { $0.id == "remaining" && $0.folder == nil })
+        #expect(board.undoLayout())
+        #expect(board.groups == original)
+        let stayCell = board.placements(options: BoardOptions())[0].tiles.first { $0.id == "stay" }?.cell
+        #expect(board.placeBatch(selection, in: group, at: TileCell(x: 1, y: 4), insertion: .end))
+        let tiles = board.placements(options: BoardOptions())[0].tiles
+        #expect(tiles.first { $0.id == "one" }?.cell == TileCell(x: 1, y: 4))
+        #expect(tiles.first { $0.id == "stay" }?.cell == stayCell)
+        board.toggleLock()
+        #expect(!board.undoLayout())
+        board.toggleLock()
+        #expect(board.undoLayout())
+        #expect(board.groups == original)
+    }
+
     @Test func movingAdjacentGroupsChangesAutomaticOrder() throws {
         let suite = "StartileTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -32,7 +87,7 @@ struct TileBoardTests {
         let destination = board.groups[1].id
         #expect(board.placeTile("one", in: source))
         #expect(board.placeTile("two", in: destination))
-        board.setManual(true, group: board.groups[1])
+        board.setAutoAlignApps(false)
 
         #expect(!board.placeTile("one", from: source, in: destination, at: TileCell()))
         #expect(board.groups[0].tiles.map(\.id) == ["one"])
@@ -46,10 +101,58 @@ struct TileBoardTests {
         #expect(board.moveGroup(destination, to: groupPoint, placements: board.placements(options: options)))
         let restored = TileBoard(defaults: defaults)
         #expect(restored.placements(options: options).last?.frame.origin == groupPoint)
-        #expect(TileBoard.tiles(in: restored.groups[1]).first { $0.id == "one" }?.cell == tileCell)
+        #expect(restored.placements(options: options).last?.tiles.first { $0.id == "one" }?.cell == tileCell)
 
-        restored.setManual(false, group: restored.groups[1])
+        restored.setAutoAlignApps(true)
         #expect(TileBoard.tiles(in: restored.groups[1]).first { $0.id == "one" }?.cell == TileCell(x: 2))
+    }
+
+    @Test func previousManualGroupsKeepTheirLayoutUntilPageAutoArrangementIsEnabled() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manualID = UUID()
+        let autoID = UUID()
+        let legacy = """
+        {"initialized":true,"pages":[{"id":"\(UUID())","manual":false,"locked":false,"groups":[
+          {"id":"\(manualID)","name":"手动组","width":4,"manual":true,"tiles":[
+            {"id":"manual-tile","size":"small","position":{"x":3,"y":2}}]},
+          {"id":"\(autoID)","name":"自动组","width":4,"manual":false,"tiles":[
+            {"id":"first","size":"small"},{"id":"second","size":"small"}]}
+        ]}]}
+        """
+        defaults.set(Data(legacy.utf8), forKey: "startile.tileBoard")
+        let board = TileBoard(defaults: defaults)
+        let options = BoardOptions()
+        #expect(!board.autoAlignApps)
+        #expect(board.placements(options: options)[0].tiles.first?.cell == TileCell(x: 3, y: 2))
+        #expect(board.placements(options: options)[1].tiles.last?.cell == TileCell(x: 1))
+        #expect(board.placeTile("first", from: autoID, in: autoID, insertion: .before("second")))
+        #expect(board.placements(options: options)[1].tiles.first?.cell == TileCell(x: 1))
+        board.setAutoAlignApps(true)
+        #expect(board.placements(options: options).allSatisfy { !$0.usesFreePlacement })
+        #expect(board.placements(options: options)[0].tiles.first?.cell == TileCell())
+        #expect(TileBoard(defaults: defaults).autoAlignApps)
+    }
+
+    @Test func deletingOnlyGroupLabelPreservesTileFramesAndStillAllowsMovingTiles() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        board.addGroup(name: "工具", tiles: [BoardTile(id: "one"), BoardTile(id: "two")])
+        board.addGroup(name: "其他")
+        let options = BoardOptions()
+        let before = try #require(board.placements(options: options).first)
+        board.removeGroupLabel(before.id)
+        let restored = TileBoard(defaults: defaults)
+        let after = try #require(restored.placements(options: options).first)
+        #expect(after.group.hidesLabel == true)
+        #expect(after.tiles.map { after.frame(for: $0) } == before.tiles.map { before.frame(for: $0) })
+        let destination = restored.groups[1].id
+        #expect(restored.placeTile("one", from: after.id, in: destination))
+        restored.removeGroup(after.id)
+        #expect(restored.groups.flatMap(\.tiles).map(\.id) == ["one"])
     }
 }
 

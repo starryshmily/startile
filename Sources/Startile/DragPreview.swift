@@ -103,6 +103,8 @@ final class TileDragPreview {
 
     var insertionPreview: InsertionPreview?
     var groupPreview: GroupPreview?
+    var batch: [TileSelection] = []
+    @ObservationIgnored var batchContainsFolder = false
 
     @ObservationIgnored private(set) var active = false
     @ObservationIgnored var canvasOrigin = CGPoint.zero
@@ -183,6 +185,8 @@ final class TileDragPreview {
         folderReorder = nil
         insertionPreview = nil
         groupPreview = nil
+        batch = []
+        batchContainsFolder = false
         active = false
         hoverFolder(nil)
         surface?.highlight(nil)

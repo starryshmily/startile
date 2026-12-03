@@ -2,7 +2,6 @@ import SwiftUI
 
 struct TileHomeView: View {
     @Bindable var state: LauncherState
-    let resize: (Bool, Bool) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -14,6 +13,8 @@ struct TileHomeView: View {
     @State private var sidebarDividerHovered = false
     @State private var hoveredGroupMenu: UUID?
     @State private var confirmDeletePage = false
+    @State private var lockedEditAttempt = 0
+    @State private var selectedTiles: [TileSelection] = []
     @State private var drag = TileDragPreview()
     @State private var openedFolder: FolderSelection?
     @State private var folderProgress = 0.0
@@ -51,18 +52,20 @@ struct TileHomeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            resizeHandle(top: true)
             toolbar
-            Divider()
             HStack(spacing: 0) {
                 if state.options.sidebarVisible || !state.query.isEmpty {
                     sidebar.frame(width: CGFloat(state.sidebarWidth))
                     sidebarDivider
                 }
                 board
+                    .overlay(alignment: .bottom) {
+                        if state.board.pageCount > 1 {
+                            pageControls.padding(.bottom, 8)
+                        }
+                    }
             }
-            if state.board.pageCount > 1 { pageControls }
-            resizeHandle(top: false)
+            .scrollEdgeEffectHidden(true, for: .top)
         }
         .background { panelBackground }
         .overlay { folderOverlay }
@@ -78,8 +81,8 @@ struct TileHomeView: View {
             .accessibilityHidden(true)
         }
         .overlay { DragPreview(preview: drag).allowsHitTesting(false).accessibilityHidden(true) }
-        .clipShape(RoundedRectangle(cornerRadius: CGFloat(state.panelCornerRadius), style: .continuous))
-        .overlay { RoundedRectangle(cornerRadius: CGFloat(state.panelCornerRadius), style: .continuous).strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false) }
+        .clipShape(panelShape)
+        .overlay { panelShape.strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false) }
         .coordinateSpace(.named(space))
         .modifier(CornerReveal(progress: state.revealProgress, corner: state.revealCorner, screenOffset: state.revealScreenOffset))
         .padding(.leading, state.revealInsets.leading)
@@ -94,9 +97,17 @@ struct TileHomeView: View {
                 return drag.titleFrames.first { $0.value.contains(point) }?.key
             }
         }
-        .onChange(of: state.board.pageID) { _, _ in editingName = nil; openedFolder = nil; folderNameDraft = nil; resizingFolder = nil; drag.finish() }
+        .onChange(of: state.board.pageID) { _, _ in editingName = nil; openedFolder = nil; folderNameDraft = nil; resizingFolder = nil; selectedTiles = []; drag.finish() }
+        .onChange(of: state.layoutUndoRevision) { _, _ in
+            editingName = nil
+            focusedGroup = nil
+            selectedTiles = []
+            openedFolder = nil
+            folderNameDraft = nil
+            drag.finish()
+        }
         .onChange(of: state.board.locked) { _, locked in
-            if locked { resizingFolder = nil; folderNameDraft = nil }
+            if locked { resizingFolder = nil; folderNameDraft = nil; selectedTiles = []; drag.finish() }
         }
         .onChange(of: drag.showsFolderBoard) { _, showsBoard in
             guard openedFolder != nil, !folderClosing else { return }
@@ -127,19 +138,23 @@ struct TileHomeView: View {
             }
         } message: { Text("此页的群组和磁贴固定项会被删除。") }
         .onChange(of: state.focusRequest) { _, _ in searchFocused = true }
+        .onChange(of: searchFocused, initial: true) { _, focused in state.searchIsFocused = focused }
         .onChange(of: state.query) { _, _ in state.resizeWindow?() }
         .onChange(of: state.revealProgress) { _, value in
             if value == 0 {
                 if let id = editingName { commitGroupName(id) }
                 if sidebarDragStart != nil { finishSidebarDrag() }
                 openedFolder = nil
+                selectedTiles = []
                 folderNameDraft = nil
                 resizingFolder = nil
                 drag.finish()
             }
         }
         .onExitCommand {
-            if editingName != nil { editingName = nil; focusedGroup = nil }
+            if drag.active { drag.finish() }
+            else if !selectedTiles.isEmpty { selectedTiles = [] }
+            else if editingName != nil { editingName = nil; focusedGroup = nil }
             else if resizingFolder != nil { withAnimation(insertionMotion) { resizingFolder = nil } }
             else if folderNameDraft != nil { folderNameDraft = nil; folderNameFocused = false }
             else if openedFolder != nil { dismissFolder() }
@@ -164,9 +179,13 @@ struct TileHomeView: View {
         }
     }
 
+    private var panelShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: CGFloat(state.panelCornerRadius), style: .continuous)
+    }
+
     @ViewBuilder
     private var panelBackground: some View {
-        let shape = RoundedRectangle(cornerRadius: CGFloat(state.panelCornerRadius), style: .continuous)
+        let shape = panelShape
         let strength = state.materialIntensity
         ZStack {
             if state.background == .glass {
@@ -181,65 +200,114 @@ struct TileHomeView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 9) {
+        let radius = CGFloat(state.panelCornerRadius)
+        let controlHeight: CGFloat = 28
+        let buttonWidth: CGFloat = 40
+        let edgeInset = max(6, radius - controlHeight / 2)
+        let buttonShape = RoundedRectangle(cornerRadius: max(0, radius - edgeInset), style: .continuous)
+        let editLabel = state.board.locked ? "此页面已锁定，请先解锁" : state.editing ? "完成编辑" : "编辑布局"
+        return HStack(spacing: 9) {
             Label("Startile", systemImage: "square.grid.2x2.fill")
                 .font(.headline)
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索应用", text: $state.query)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                    .onSubmit {
-                        if !state.query.isEmpty, let first = state.shownApps.first { state.launch(first) }
-                    }
-            }
-            .padding(7)
-            .background(.primary.opacity(0.07), in: RoundedRectangle(
-                cornerRadius: min(17, CGFloat(state.panelCornerRadius) * 0.62), style: .continuous))
-            if state.board.locked {
+                .frame(height: controlHeight)
+            ToolbarLockBubble(progress: state.board.locked ? 1 : 0, buttonWidth: buttonWidth) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("搜索应用", text: $state.query)
+                        .textFieldStyle(.plain)
+                        .focused($searchFocused)
+                        .onSubmit { state.openSearchResult() }
+                }
+                .padding(.horizontal, 7)
+                .frame(height: controlHeight)
+                .background(.primary.opacity(0.07), in: RoundedRectangle(
+                    cornerRadius: min(17, radius * 0.62), style: .continuous))
+            } lock: {
                 Button {
                     state.board.unlockCurrentPage(state.board.pageID)
-                } label: { Image(systemName: "lock.fill") }
-                    .help("解锁第 \(state.board.pageIndex + 1) 页")
-                    .accessibilityLabel("解锁当前页面")
+                } label: {
+                    Image(systemName: "lock.fill")
+                        .frame(width: buttonWidth, height: controlHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(.primary.opacity(0.08), in: buttonShape)
+                .help("解锁第 \(state.board.pageIndex + 1) 页")
+                .accessibilityLabel("解锁当前页面")
+                .allowsHitTesting(state.board.locked)
+                .accessibilityHidden(!state.board.locked)
             }
+            .animation(reduceMotion ? nil : .spring(response: 0.62, dampingFraction: 0.70), value: state.board.locked)
             Button {
-                guard state.requireUnlocked() else { return }
+                guard !state.board.locked else {
+                    if !reduceMotion { lockedEditAttempt += 1 }
+                    return
+                }
                 state.editing.toggle()
             } label: {
-                Image(systemName: state.editing ? "checkmark" : "square.and.pencil")
+                Image(systemName: state.editing && !state.board.locked ? "checkmark" : "square.and.pencil")
                     .contentTransition(.symbolEffect(.replace))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: state.editing)
-            }.accessibilityLabel(state.editing ? "完成编辑" : "编辑布局").help(state.editing ? "完成编辑" : "编辑布局")
+                    .keyframeAnimator(initialValue: CGFloat.zero, trigger: lockedEditAttempt) { symbol, offset in
+                        symbol.offset(x: offset)
+                    } keyframes: { _ in
+                        LinearKeyframe(-3.5, duration: 0.035)
+                        LinearKeyframe(3.5, duration: 0.055)
+                        LinearKeyframe(-2.5, duration: 0.050)
+                        LinearKeyframe(1.5, duration: 0.045)
+                        LinearKeyframe(0, duration: 0.045)
+                    }
+                    .frame(width: buttonWidth, height: controlHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(.primary.opacity(0.08), in: buttonShape)
+            .accessibilityLabel(state.editing && !state.board.locked ? "完成编辑" : "编辑布局")
+            .accessibilityHint(state.board.locked ? "此页面已锁定" : "")
+            .help(editLabel)
             Button {
                 state.openSettings?()
             } label: {
                 Image(systemName: "gearshape")
-            }.accessibilityLabel("设置").help("设置")
+                    .frame(width: buttonWidth, height: controlHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(.primary.opacity(0.08), in: buttonShape)
+            .accessibilityLabel("设置").help("设置")
         }
-        .padding(.horizontal, Self.padding).padding(.bottom, 9)
+        .padding(.leading, Self.padding)
+        .padding([.top, .trailing], edgeInset)
+        .padding(.bottom, 8)
     }
 
     private var pageControls: some View {
-        HStack(spacing: 12) {
-            Button { state.selectPage(state.board.pageIndex - 1) } label: { Image(systemName: "chevron.left") }
+        let compact = state.board.pageCount > 14
+        return HStack(spacing: compact ? 1 : 2) {
+            Button { state.selectPage(state.board.pageIndex - 1) } label: {
+                Image(systemName: "chevron.left").frame(width: 24, height: 26).contentShape(Rectangle())
+            }
                 .disabled(state.board.pageIndex == 0).accessibilityLabel("上一页")
             ForEach(0..<state.board.pageCount, id: \.self) { index in
                 Button { state.selectPage(index) } label: {
                     Circle().fill(index == state.board.pageIndex ? Color.primary : Color.secondary.opacity(0.44))
                         .frame(width: index == state.board.pageIndex ? 9 : 6,
                                height: index == state.board.pageIndex ? 9 : 6)
-                        .frame(width: 20, height: 24)
+                        .frame(width: compact ? 13 : 18, height: 26)
                         .contentShape(Rectangle())
                 }.accessibilityLabel("第 \(index + 1) 页")
                     .accessibilityAddTraits(index == state.board.pageIndex ? .isSelected : [])
             }
-            Button { state.selectPage(state.board.pageIndex + 1) } label: { Image(systemName: "chevron.right") }
+            Button { state.selectPage(state.board.pageIndex + 1) } label: {
+                Image(systemName: "chevron.right").frame(width: 24, height: 26).contentShape(Rectangle())
+            }
                 .disabled(state.board.pageIndex + 1 == state.board.pageCount).accessibilityLabel("下一页")
         }
         .buttonStyle(.plain)
         .font(.system(size: 11, weight: .semibold))
-        .padding(.top, 4)
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 5)
+        .glassEffect(.regular.interactive(), in: .capsule)
     }
 
     @ViewBuilder
@@ -257,7 +325,9 @@ struct TileHomeView: View {
             }
         }
         Divider()
-        Toggle("自动对齐 App", isOn: Binding(get: { state.board.autoAlignApps }, set: { enabled in
+        Button("撤销布局操作", systemImage: "arrow.uturn.backward") { state.undoBoardLayout() }
+            .disabled(!state.board.canUndoLayout)
+        Toggle("自动排列磁贴", isOn: Binding(get: { state.board.autoAlignApps }, set: { enabled in
             guard state.requireUnlocked() else { return }
             withAnimation(insertionMotion) { state.board.setAutoAlignApps(enabled) }
             state.resizeWindow?()
@@ -268,7 +338,7 @@ struct TileHomeView: View {
             state.board.toggleLock()
         }
         if state.board.manual && !state.board.locked {
-            Button("紧凑排列分组", systemImage: "rectangle.grid.2x2") {
+            Button("分组紧凑排列", systemImage: "rectangle.grid.2x2") {
                 withAnimation(insertionMotion) { state.board.setManual(false, placements: state.groups) }
                 state.resizeWindow?()
             }
@@ -284,26 +354,13 @@ struct TileHomeView: View {
         state.selectPage(next)
     }
 
-    private func resizeHandle(top: Bool) -> some View {
-        Capsule()
-            .fill(.secondary.opacity(0.45))
-            .frame(width: 31, height: 3)
-            .frame(maxWidth: .infinity)
-            .frame(height: 12)
-            .contentShape(Rectangle())
-            .pointerStyle(.rowResize)
-            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { _ in if checkDragUnlocked() { resize(top, false) } }
-                .onEnded { _ in if !state.board.locked { resize(top, true) } })
-            .help(top ? "拖动调整窗口上边缘" : "拖动调整窗口下边缘")
-    }
-
     private var sidebarDivider: some View {
         Rectangle()
             .fill(Color.primary.opacity(sidebarDividerHovered || sidebarDragStart != nil ? 0.27 : 0.11))
             .frame(width: 1)
             .frame(width: Self.sidebarDividerWidth)
             .frame(maxHeight: .infinity)
+            .mask { ScrollTopGradient(isFaded: true) }
             .contentShape(Rectangle())
             .onHover { sidebarDividerHovered = $0 }
             .pointerStyle(.columnResize)
@@ -330,20 +387,27 @@ struct TileHomeView: View {
     }
 
     private var sidebar: some View {
-        VerticalScroll(proximityWidth: 21) {
-            LazyVStack(alignment: .leading, spacing: 3) {
-                ForEach(sidebarEntries) { entry in
-                    switch entry {
-                    case .heading(let section): sidebarSectionHeading(section)
-                    case .app(_, let app): sidebarRow(app)
-                    case .message(_, let message):
-                        Text(message).font(.callout).foregroundStyle(.secondary).padding(.leading, 7)
+        ScrollViewReader { scroll in
+            VerticalScroll(proximityWidth: 21, fadesTop: true) {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    ForEach(sidebarEntries) { entry in
+                        Group {
+                            switch entry {
+                            case .heading(let section): sidebarSectionHeading(section)
+                            case .app(let section, let app): sidebarRow(app, isSearch: section == .search)
+                            case .message(_, let message):
+                                Text(message).font(.callout).foregroundStyle(.secondary).padding(.leading, 7)
+                            }
+                        }
+                        .id(entry.id)
                     }
                 }
+                .padding(12)
             }
-            .padding(12)
+            .onChange(of: state.searchSelection) { _, id in
+                if let id { scroll.scrollTo(SidebarEntry.ID.app(.search, id)) }
+            }
         }
-        .background(.primary.opacity(0.035))
     }
 
     private var sidebarEntries: [SidebarEntry] {
@@ -412,19 +476,23 @@ struct TileHomeView: View {
             .help(help)
     }
 
-    private func sidebarRow(_ app: AppItem) -> some View {
-        Button { if !drag.active { state.launch(app) } } label: {
+    private func sidebarRow(_ app: AppItem, isSearch: Bool) -> some View {
+        let item = TileSelection(groupID: nil, id: app.id)
+        let selected = selectedTiles.contains(item) || (isSearch && state.searchSelection == app.id)
+        return Button {
+            guard !drag.active, !handleSelectionClick(item) else { return }
+            state.launch(app)
+        } label: {
             HStack(spacing: 8) {
                 appIcon(app, size: 25)
                 Text(app.name).lineLimit(1)
                 Spacer()
             }
             .padding(.horizontal, 7).frame(height: 33)
-            .background(.primary.opacity(hoveredTile == app.id ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 7))
+            .background(Color.accentColor.opacity(selected ? 0.23 : 0), in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { if !drag.active { hoveredTile = $0 ? app.id : nil } }
+        .buttonStyle(SidebarRowStyle(canHighlight: { !drag.active }))
         .highPriorityGesture(tileDrag(id: app.id, from: nil, icon: state.icon(for: app)))
             .contextMenu { sidebarMenu(app) }
     }
@@ -433,7 +501,7 @@ struct TileHomeView: View {
     private func sidebarMenu(_ app: AppItem) -> some View {
         Menu("固定到…") {
             ForEach(state.groups) { group in
-                Button(group.group.name) {
+                Button(group.group.displayName) {
                     guard state.requireUnlocked() else { return }
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                         _ = state.board.placeTile(app.id, in: group.id)
@@ -442,7 +510,7 @@ struct TileHomeView: View {
                 }.disabled(group.group.tiles.contains { $0.id == app.id })
                 ForEach(group.group.tiles.filter { $0.folder != nil }) { tile in
                     if let folder = tile.folder {
-                        Button("\(group.group.name) / \(folder.name)") {
+                        Button("\(group.group.displayName) / \(folder.name)") {
                             if state.requireUnlocked() { state.board.putInFolder(app.id, folderID: tile.id, in: group.id) }
                         }.disabled(folder.apps.contains(app.id))
                     }
@@ -511,7 +579,7 @@ struct TileHomeView: View {
         let height = max((size.height - Self.padding * 2) / fit.scale,
                          maxY + extra / fit.scale, 1)
         let apps = Dictionary(uniqueKeysWithValues: state.apps.map { ($0.id, $0) })
-        return VerticalScroll {
+        return VerticalScroll(fadesTop: true) {
             VStack(alignment: .leading, spacing: 0) {
                 Color.clear
                     .frame(width: width, height: height * fit.scale)
@@ -552,6 +620,7 @@ struct TileHomeView: View {
     private func groupView(_ item: GroupPlacement, display: GroupPlacement,
                            preview: TileDragPreview.InsertionPreview?, apps: [String: AppItem]) -> some View {
         let displayTiles = Dictionary(uniqueKeysWithValues: display.tiles.map { ($0.id, $0) })
+        let liftedBatch = Set(drag.batch)
         let slot = preview?.groupID == item.id ? preview.flatMap { displayTiles[$0.tileID] } : nil
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
@@ -564,7 +633,7 @@ struct TileHomeView: View {
                             await Task.yield()
                             if editingName == item.id { focusedGroup = item.id }
                         }
-                } else {
+                } else if item.group.hidesLabel != true {
                     Text(item.group.name.isEmpty ? "新分组" : item.group.name)
                         .font(.callout.weight(.semibold)).lineLimit(1)
                         .padding(.vertical, 5)
@@ -600,7 +669,8 @@ struct TileHomeView: View {
                 }
                 ForEach(item.tiles.filter { state.library.hidden[$0.id] == nil }) { tile in
                     let position = displayTiles[tile.id] ?? tile
-                    let lifted = preview?.tileID == tile.id && (preview?.sourceGroup == item.id || preview?.groupID == item.id)
+                    let lifted = liftedBatch.contains(TileSelection(groupID: item.id, id: tile.id))
+                        || (preview?.tileID == tile.id && (preview?.sourceGroup == item.id || preview?.groupID == item.id))
                     // Keep the original gesture view mounted even if the prospective layout moves its tile.
                     tileView(tile, apps: apps, in: item)
                         .opacity(lifted ? 0 : 1)
@@ -608,7 +678,10 @@ struct TileHomeView: View {
                         .transition(.scale(scale: 0.93).combined(with: .opacity))
                         .offset(x: CGFloat(position.cell.x) * item.pitch, y: CGFloat(position.cell.y) * item.pitch)
                 }
-                if let slot {
+                let batchSlots = preview?.groupID == item.id ? display.tiles.filter { tile in
+                    drag.batch.contains(where: { $0.id == tile.id })
+                } : []
+                ForEach(batchSlots.isEmpty ? (slot.map { [$0] } ?? []) : batchSlots) { slot in
                     let width = CGFloat(slot.width) * display.pitch - CGFloat(display.tileGap)
                     let height = CGFloat(slot.height) * display.pitch - CGFloat(display.tileGap)
                     let shape = tileShape(width: width, height: height)
@@ -658,14 +731,18 @@ struct TileHomeView: View {
                 })) {
                     ForEach(2...14, id: \.self) { Text("\($0) 格").tag($0) }
                 }
-                Button(item.group.manual ? "关闭手动摆放磁贴" : "开启手动摆放磁贴") {
-                    state.board.setManual(!item.group.manual, group: item.group)
-                    state.resizeWindow?()
-                }
                 Divider()
                 Menu("删除", systemImage: "trash") {
-                    Button("此群组", role: .destructive) {
-                        state.board.removeGroup(item.id); state.resizeWindow?()
+                    if item.group.hidesLabel != true {
+                        Button("仅标签") {
+                            if editingName == item.id { editingName = nil; focusedGroup = nil }
+                            state.board.removeGroupLabel(item.id)
+                        }
+                    }
+                    Button("整个群组", role: .destructive) {
+                        if editingName == item.id { editingName = nil; focusedGroup = nil }
+                        withAnimation(insertionMotion) { state.board.removeGroup(item.id) }
+                        state.resizeWindow?()
                     }
                 }
                 Button("锁定此页面", systemImage: "lock") {
@@ -678,6 +755,8 @@ struct TileHomeView: View {
                 .frame(minWidth: 25, minHeight: 24)
                 .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("群组菜单")
@@ -714,6 +793,8 @@ struct TileHomeView: View {
     }
 
     private func tileView(_ tile: BoardPlacement<BoardTile>, apps: [String: AppItem], in item: GroupPlacement) -> some View {
+        let selection = TileSelection(groupID: item.id, id: tile.id)
+        let selected = selectedTiles.contains(selection)
         let app = apps[tile.id]
         let local = FolderGroup.url(for: tile.id)
         let website = WebTile.url(for: tile.id)
@@ -747,6 +828,7 @@ struct TileHomeView: View {
             : drag.armedFolder == destination ? 1.055 : 1.0
         return Button {
             guard !drag.active, resizingFolder == nil else { return }
+            guard !handleSelectionClick(selection) else { return }
             if folder != nil { showFolder(in: item.id, tile: tile.id) }
             else if let app, !state.editing { state.launch(app) }
             else if let local, !state.editing { state.launchLocal(local) }
@@ -797,6 +879,7 @@ struct TileHomeView: View {
             }
             .clipShape(shape)
             .overlay {
+                if selected { shape.strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false) }
                 if folder == nil && (iconColor == nil || hovered) {
                     shape.strokeBorder(foreground.opacity(iconColor == nil ? 0.10 : 0.18)).allowsHitTesting(false)
                 }
@@ -1136,8 +1219,7 @@ struct TileHomeView: View {
             ? state.board.groups.first { $0.id == entry.group }?.tiles.first { $0.id == entry.tile }?.folder
             : nil
         let count = folder?.apps.filter { state.library.hidden[$0] == nil }.count ?? 0
-        let incoming = isDestination ? drag.incomingItem : nil
-        let extra = incoming.map { folder?.apps.contains($0) == true ? 0 : 1 } ?? 0
+        let extra = isDestination ? destinationIncomingIDs.filter { folder?.apps.contains($0) != true }.count : 0
         let showsNames = state.options.appTileNamesVisible || (folder?.apps.contains {
             FolderGroup.url(for: $0) != nil || WebTile.url(for: $0) != nil
         } ?? false)
@@ -1215,13 +1297,13 @@ struct TileHomeView: View {
         let placement = state.groups.first { $0.id == destination.groupID }
         let tile = placement?.tiles.first { $0.id == destination.tileID }
         let folder = tile?.item.folder
-        let ids = folder?.apps.filter { $0 != drag.incomingItem && state.library.hidden[$0] == nil } ?? []
+        let incoming = destinationIncomingIDs
+        let ids = folder?.apps.filter { !incoming.contains($0) && state.library.hidden[$0] == nil } ?? []
         let apps = Dictionary(uniqueKeysWithValues: state.apps.map { ($0.id, $0) })
-        let hasIncoming = drag.incomingItem != nil
         let named = state.options.appTileNamesVisible || ids.contains {
             FolderGroup.url(for: $0) != nil || WebTile.url(for: $0) != nil
         }
-        let layout = FolderPanelLayout(itemCount: ids.count + (hasIncoming ? 1 : 0), showsNames: named, available: available)
+        let layout = FolderPanelLayout(itemCount: ids.count + incoming.count, showsNames: named, available: available)
         let target = CGRect(x: (available.width - layout.width) / 2, y: (available.height - layout.height) / 2,
                             width: layout.width, height: layout.height)
         let source = tileInWindow(destination.tileID, groupID: destination.groupID) ?? target
@@ -1385,8 +1467,10 @@ struct TileHomeView: View {
                 let local = FolderGroup.url(for: id)
                 let web = WebTile.url(for: id)
                 let name = state.tileCatalog.entries[id]?.name ?? app?.name ?? local?.lastPathComponent ?? web?.host ?? id
+                let item = TileSelection(groupID: selection.group, id: id, folderID: selection.tile)
+                let selected = selectedTiles.contains(item)
                 Button {
-                    guard !drag.active else { return }
+                    guard !drag.active, !handleSelectionClick(item) else { return }
                     if let app { state.launch(app) }
                     else if let local { state.launchLocal(local) }
                     else if let web { state.launchWebsite(web) }
@@ -1401,10 +1485,11 @@ struct TileHomeView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: layout.rowHeight, alignment: .top)
+                    .background(Color.accentColor.opacity(selected ? 0.23 : 0), in: RoundedRectangle(cornerRadius: 9))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(FolderItemButtonStyle())
-                .opacity((receiving ? drag.incomingItem : drag.folderReorder?.source) == id ? 0 : 1)
+                .opacity(drag.batch.contains(item) || (receiving ? destinationIncomingIDs.contains(id) : drag.folderReorder?.source == id) ? 0 : 1)
                 .help(name)
                 .accessibilityLabel(name)
                 .highPriorityGesture(tileDrag(id: id, from: selection.group, fromFolder: selection.tile,
@@ -1433,18 +1518,27 @@ struct TileHomeView: View {
                 drag.folderGridFrame = $0
                 if drag.active, !drag.showsFolderBoard, drag.folderScrollDirection != 0,
                    let source = drag.folderReorder?.source {
-                    withAnimation(insertionMotion) {
-                        drag.reorderFolderPreview(source: source, items: ids, layout: layout, at: drag.pointer, final: true)
+                    if drag.batch.isEmpty {
+                        withAnimation(insertionMotion) {
+                            drag.reorderFolderPreview(source: source, items: ids, layout: layout, at: drag.pointer, final: true)
+                        }
+                    } else {
+                        let lead = TileSelection(groupID: selection.group, id: source, folderID: selection.tile)
+                        updateBatchDrag(at: drag.pointer, lead: lead, folderItems: ids, folderLayout: layout)
                     }
                 }
             }
         }
     }
 
+    private var destinationIncomingIDs: [String] {
+        guard let item = drag.incomingItem else { return [] }
+        return drag.batch.isEmpty ? [item] : drag.batch.map(\.id)
+    }
+
     private func destinationPreview(_ ids: [String]) -> [String] {
-        guard let item = drag.incomingItem else { return ids }
         var preview = ids
-        preview.insert(item, at: min(ids.count, drag.destinationInsertion ?? ids.count))
+        preview.insert(contentsOf: destinationIncomingIDs, at: min(ids.count, drag.destinationInsertion ?? ids.count))
         return preview
     }
 
@@ -1546,11 +1640,200 @@ struct TileHomeView: View {
         return drag.targetFrame(group.frame(for: tile))
     }
 
+    private func handleSelectionClick(_ item: TileSelection) -> Bool {
+        guard NSEvent.modifierFlags.contains(.command) else {
+            selectedTiles = []
+            return false
+        }
+        guard checkDragUnlocked() else { return true }
+        if let index = selectedTiles.firstIndex(of: item) {
+            selectedTiles.remove(at: index)
+        } else {
+            selectedTiles.removeAll {
+                $0.id == item.id || ($0.groupID == item.groupID && ($0.folderID == item.id || item.folderID == $0.id))
+            }
+            selectedTiles.append(item)
+        }
+        return true
+    }
+
+    private func batchArtwork(_ selection: [TileSelection], leading: TileSelection) -> NSImage? {
+        let apps = Dictionary(uniqueKeysWithValues: state.apps.map { ($0.id, $0) })
+        let cards = Array(([leading] + selection.filter { $0 != leading }).prefix(3))
+        let renderer = ImageRenderer(content: ZStack(alignment: .topTrailing) {
+            ZStack {
+                ForEach(Array(cards.enumerated()).reversed(), id: \.offset) { index, item in
+                    let shape = tileShape(width: 51, height: 51)
+                    Group {
+                        if let folder = state.board.tile(for: item)?.folder {
+                            folderIcon(folder, apps: apps, columns: 1, rows: 1)
+                        } else {
+                            itemIcon(item.id, apps: apps, size: 42)
+                        }
+                    }
+                    .frame(width: 51, height: 51)
+                    .background(Color(nsColor: .windowBackgroundColor), in: shape)
+                    .clipShape(shape)
+                    .overlay { shape.strokeBorder(.primary.opacity(0.13)) }
+                    .rotationEffect(.degrees(index == 0 ? 0 : index == 1 ? -9 : 10))
+                    .offset(x: index == 0 ? -2 : index == 1 ? -7 : 5, y: index == 0 ? 3 : -4)
+                }
+            }
+            .frame(width: 67, height: 67)
+            Text("\(selection.count)")
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 5).frame(minWidth: 19, minHeight: 19)
+                .background(.red, in: Capsule())
+                .overlay { Capsule().strokeBorder(.white.opacity(0.85)) }
+        }.environment(\.colorScheme, colorScheme))
+        renderer.scale = 2
+        return renderer.nsImage
+    }
+
+    private func updateBatchDrag(at point: CGPoint, lead: TileSelection, folderItems: [String], folderLayout: FolderPanelLayout?) {
+        if let folderLayout, !drag.showsFolderBoard {
+            let outside = !drag.folderFrame.insetBy(dx: 10, dy: 10).contains(point)
+            drag.watchFolderExit(outside: outside) {
+                withAnimation(insertionMotion) { drag.folderReorder = nil }
+                drag.showsFolderBoard = true
+                updateBatchDrag(at: drag.pointer, lead: lead, folderItems: folderItems, folderLayout: folderLayout)
+            }
+            if outside { drag.folderScrollDirection = 0; return }
+            updateFolderEdgeScroll(at: point, panel: drag.folderFrame, layout: folderLayout)
+            let moving = drag.batch.map(\.id)
+            if drag.batchContainsFolder {
+                drag.showsFolderBoard = true
+            } else {
+                let order = folderItems.filter { !moving.contains($0) }
+                let index = folderLayout.nearestSlot(to: point, in: drag.folderGridFrame, count: order.count + 1) ?? order.count
+                var preview = order
+                preview.insert(contentsOf: moving, at: min(index, order.count))
+                let frame = folderLayout.slotFrame(index, in: drag.folderGridFrame)
+                if drag.folderReorder?.order != preview {
+                    withAnimation(insertionMotion) {
+                        drag.folderReorder = .init(source: lead.id, order: preview, point: point, destination: frame)
+                    }
+                }
+                if !reduceMotion { drag.attract(to: frame) }
+                return
+            }
+        }
+        if updateDestination(at: point) { return }
+        if let (group, target) = batchMergeTarget(at: point, lead: lead) {
+            updateInsertionPreview(nil)
+            let frame = drag.targetFrame(group.frame(for: target))
+            drag.hoverFolder(target.item.folder == nil ? nil : .init(groupID: group.id, tileID: target.id), item: lead.id)
+            drag.highlight(frame)
+            if !reduceMotion { drag.attract(to: frame) }
+            return
+        }
+        drag.hoverFolder(nil)
+        drag.highlight(nil)
+        guard let (group, cell, insertion) = batchPlan(at: point, lead: lead) else {
+            updateInsertionPreview(nil)
+            drag.attract(to: nil)
+            return
+        }
+        let current = drag.insertionPreview
+        if current?.groupID != group.id || current?.cell != cell || current?.insertion != insertion {
+            let placements = state.board.previewBatch(drag.batch, in: group.id, at: cell, insertion: insertion, options: state.options)
+            updateInsertionPreview(placements.map {
+                .init(groupID: group.id, insertion: insertion, cell: cell, tileID: lead.id, sourceGroup: lead.groupID,
+                      entryPoint: point, placements: Dictionary(uniqueKeysWithValues: $0.map { ($0.id, $0) }))
+            })
+        }
+        if !reduceMotion, let display = drag.insertionPreview?.placements[group.id],
+           let slot = display.tiles.first(where: { $0.id == lead.id }) {
+            drag.attract(to: drag.targetFrame(display.frame(for: slot)))
+        }
+    }
+
+    private func batchMergeTarget(at point: CGPoint, lead: TileSelection) -> (GroupPlacement, BoardPlacement<BoardTile>)? {
+        guard !drag.batchContainsFolder,
+              insertionTarget(at: point, excluding: lead.id) == nil,
+              let (group, target) = mergeTarget(at: point, excluding: lead.id),
+              !drag.batch.contains(where: { $0.id == target.id || ($0.groupID == group.id && $0.folderID == target.id) })
+        else { return nil }
+        return (group, target)
+    }
+
+    private func batchPlan(at point: CGPoint, lead: TileSelection)
+        -> (group: GroupPlacement, cell: TileCell?, insertion: TileInsertion)? {
+        guard drag.boardFrame.contains(point), let tile = state.board.tile(for: drag.batch.first ?? lead) else { return nil }
+        if let (group, seam) = insertionTarget(at: point, excluding: lead.id) { return (group, nil, .before(seam)) }
+        let canvas = drag.canvasPoint(point)
+        guard let group = closestGroup(to: canvas) else { return nil }
+        if !group.usesFreePlacement { return (group, nil, group.insertion(at: canvas, excluding: lead.id)) }
+        let selected = Set(drag.batch.filter { $0.groupID == group.id && $0.folderID == nil }.map(\.id))
+        let remaining = group.excludingFromDrop(selected)
+        let cell = remaining.nearestSlot(to: canvas, size: tile.size, span: tile.folderSpan)
+        return (group, cell, .end)
+    }
+
+    private func finishBatchDrag(at point: CGPoint, lead: TileSelection, folderItems: [String], folderLayout: FolderPanelLayout?,
+                                 fallback: CGRect?) {
+        if let destination = drag.destinationFolder, drag.destinationPanelFrame.contains(point) {
+            _ = updateDestination(at: point)
+            let index = drag.destinationInsertion ?? drag.destinationItems.count
+            let anchor = drag.destinationItems.indices.contains(index) ? drag.destinationItems[index] : nil
+            let target = TileSelection(groupID: destination.groupID, id: destination.tileID)
+            if state.board.placeBatchInFolder(drag.batch, in: target, insertion: anchor.map(TileInsertion.before) ?? .end) != nil {
+                let slot = drag.destinationColumns?.slotFrame(index, in: drag.destinationGridFrame)
+                if lead.folderID != nil { openedFolder = nil; folderNameDraft = nil }
+                selectedTiles = []
+                closeDestination(destination)
+                drag.finish(at: slot, animate: !reduceMotion)
+                state.resizeWindow?()
+            } else { drag.finish() }
+            return
+        }
+        if let groupID = lead.groupID, let folderID = lead.folderID, folderLayout != nil,
+           !drag.showsFolderBoard, drag.folderFrame.insetBy(dx: 10, dy: 10).contains(point) {
+            updateBatchDrag(at: point, lead: lead, folderItems: folderItems, folderLayout: folderLayout)
+            if let reorder = drag.folderReorder {
+                let accepted = withAnimation(insertionMotion) {
+                    if drag.batch.allSatisfy({ $0.groupID == groupID && $0.folderID == folderID }) {
+                        state.board.reorderFolderItems(reorder.order, folderID: folderID, in: groupID)
+                        return true
+                    }
+                    let last = drag.batch.last.flatMap { reorder.order.firstIndex(of: $0.id) }
+                    let anchor = last.flatMap { reorder.order.dropFirst($0 + 1).first }
+                    return state.board.placeBatchInFolder(drag.batch, in: .init(groupID: groupID, id: folderID),
+                                                        insertion: anchor.map(TileInsertion.before) ?? .end) != nil
+                }
+                if accepted { selectedTiles = []; state.resizeWindow?() }
+                drag.finish(at: reorder.destination, animate: !reduceMotion)
+                return
+            }
+        }
+        if let (group, target) = batchMergeTarget(at: point, lead: lead) {
+            let result = withAnimation(insertionMotion) {
+                state.board.placeBatchInFolder(drag.batch, in: .init(groupID: group.id, id: target.id), creating: target.item.folder == nil)
+            }
+            if result != nil { selectedTiles = [] }
+            completeDrop(result, in: group.id, fromFolder: lead.folderID, folding: true, fallback: fallback)
+        } else if let (group, cell, insertion) = batchPlan(at: point, lead: lead) {
+            let accepted = withAnimation(insertionMotion) {
+                let accepted = state.board.placeBatch(drag.batch, in: group.id, at: cell, insertion: insertion)
+                if accepted { selectedTiles = [] }
+                drag.insertionPreview = nil
+                return accepted
+            }
+            completeDrop(accepted ? lead.id : nil, in: group.id, fromFolder: lead.folderID, folding: false, fallback: fallback)
+        } else {
+            drag.finish(at: fallback.map(drag.targetFrame), animate: !reduceMotion)
+        }
+    }
+
     private func tileDropPlan(at pointer: CGPoint, excluding id: String, size: TileSize, span: TileSpan?)
         -> (group: GroupPlacement, cell: TileCell?, insertion: TileInsertion)? {
         guard drag.boardFrame.contains(pointer) else { return nil }
         let center = drag.canvasPoint(drag.ghostCenter)
         let groups = state.groups
+        if let (group, seam) = insertionTarget(at: pointer, excluding: id) {
+            return (group, nil, .before(seam))
+        }
         let candidates = groups.filter { group in
             let frame = group.frame
             return center.x >= frame.minX && center.x < frame.maxX && center.y >= frame.maxY
@@ -1579,6 +1862,28 @@ struct TileHomeView: View {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(space))
             .onChanged { value in
                 guard resizingFolder == nil, checkDragUnlocked() else { return }
+                let lead = TileSelection(groupID: source, id: id, folderID: fromFolder)
+                if !drag.active {
+                    if selectedTiles.contains(lead) {
+                        let valid = selectedTiles.filter {
+                            state.board.tile(for: $0) != nil && (state.library.hidden[$0.id] != .deep)
+                        }
+                        if valid.count > 1 {
+                            drag.batch = valid
+                            drag.batchContainsFolder = valid.contains { state.board.tile(for: $0)?.folder != nil }
+                            let frame = CGRect(x: value.startLocation.x - 34, y: value.startLocation.y - 34, width: 68, height: 68)
+                            drag.begin(at: value.startLocation, sourceFrame: frame, icon: icon,
+                                       snapshot: { batchArtwork(valid, leading: lead) })
+                        }
+                    } else if !selectedTiles.isEmpty {
+                        selectedTiles = []
+                    }
+                }
+                if !drag.batch.isEmpty {
+                    drag.follow(value.location)
+                    updateBatchDrag(at: value.location, lead: lead, folderItems: folderItems, folderLayout: folderLayout)
+                    return
+                }
                 let originalFrame = sourceRect.map(drag.targetFrame) ?? folderItems.firstIndex(of: id).flatMap {
                     folderLayout?.slotFrame($0, in: drag.folderGridFrame)
                 }
@@ -1616,7 +1921,8 @@ struct TileHomeView: View {
                     return
                 }
                 drag.hoverFolder(nil)
-                let plan = snapshot != nil || !state.board.autoAlignApps
+                let overApp = target != nil && insertionTarget(at: value.location, excluding: id) == nil
+                let plan = snapshot != nil || !state.board.autoAlignApps && !overApp
                     ? tileDropPlan(at: value.location, excluding: id, size: size, span: span)
                     : proposedInsertion(at: value.location, excluding: id, canMerge: canMerge).map { ($0.0, nil, $0.1) }
                 if let (group, cell, insertion) = plan {
@@ -1658,6 +1964,11 @@ struct TileHomeView: View {
             .onEnded { value in
                 guard drag.active, !state.board.locked else { drag.finish(); return }
                 drag.follow(value.location)
+                if !drag.batch.isEmpty {
+                    finishBatchDrag(at: value.location, lead: .init(groupID: source, id: id, folderID: fromFolder),
+                                    folderItems: folderItems, folderLayout: folderLayout, fallback: sourceRect)
+                    return
+                }
                 if let destination = drag.destinationFolder,
                    drag.destinationPanelFrame.contains(value.location) {
                     _ = updateDestination(at: value.location)
@@ -1705,9 +2016,9 @@ struct TileHomeView: View {
                     return
                 }
 
-                let droppingIntoFolder = canMerge && mergeTarget(at: value.location, excluding: id)?.1.item.folder != nil
+                let droppingOntoTile = canMerge && mergeTarget(at: value.location, excluding: id) != nil
                     && insertionTarget(at: value.location, excluding: id) == nil
-                if (snapshot != nil || !state.board.autoAlignApps && !droppingIntoFolder),
+                if (snapshot != nil || !state.board.autoAlignApps && !droppingOntoTile),
                    let plan = tileDropPlan(at: value.location, excluding: id, size: size, span: span) {
                     let placed = withAnimation(insertionMotion) {
                         let ok = state.board.placeTile(id, from: source, fromFolder: fromFolder, in: plan.group.id,
@@ -1755,7 +2066,7 @@ struct TileHomeView: View {
                     ? group.nearestSlot(to: drag.canvasPoint(drag.ghostCenter), size: size, span: span, excluding: id)
                     : nil
                 let insertion = seam.map { TileInsertion.before($0.1) }
-                    ?? (group.group.manual || onHeading ? .end : group.insertion(at: pointer, excluding: id))
+                    ?? (group.usesFreePlacement || onHeading ? .end : group.insertion(at: pointer, excluding: id))
                 let placed = withAnimation(insertionMotion) {
                     state.board.placeTile(id, from: source, fromFolder: fromFolder, in: group.id, at: cell, insertion: insertion)
                 }
@@ -1843,7 +2154,7 @@ struct TileHomeView: View {
             return (group, .before(seam))
         }
         let canvas = drag.canvasPoint(point)
-        guard let group = groups.first(where: { !$0.group.manual && $0.frame.contains(canvas) }),
+        guard let group = groups.first(where: { !$0.usesFreePlacement && $0.frame.contains(canvas) }),
               canvas.y >= group.frame.minY + GroupPlacement.titleHeight,
               tile == nil else { return nil }
         return (group, group.insertion(at: canvas, excluding: id))
@@ -2071,8 +2382,84 @@ struct FolderPanelLayout {
     }
 }
 
+private struct ToolbarLockBubble<Search: View, Lock: View>: View, Animatable {
+    var progress: CGFloat
+    let buttonWidth: CGFloat
+    @ViewBuilder let search: () -> Search
+    @ViewBuilder let lock: () -> Lock
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        let amount = min(1, max(0, progress))
+        let stretch = 4 * amount * (1 - amount)
+        let scale = 0.3 + 0.7 * max(0, progress)
+        let xScale = scale + stretch * 0.24
+        let lockOffset = -buttonWidth * 0.55 * pow(1 - amount, 1.2)
+        let separation = (buttonWidth + 9) * amount
+        search()
+            .padding(.trailing, separation)
+            .overlay(alignment: .trailing) {
+                ZStack(alignment: .trailing) {
+                    connection(amount: amount, separation: separation, lockOffset: lockOffset, scale: xScale)
+                    lock()
+                        .scaleEffect(x: xScale, y: scale - stretch * 0.14)
+                        .offset(x: lockOffset)
+                        .opacity(Double(min(1, amount * amount * 1.8)))
+                }
+            }
+    }
+
+    private func connection(amount: CGFloat, separation: CGFloat, lockOffset: CGFloat, scale: CGFloat) -> some View {
+        let width = buttonWidth + 12
+        let left = width - separation - 1.5
+        let right = width + lockOffset - buttonWidth / 2 * (1 + scale) + 1.5
+        let length = max(0, right - left)
+        let pinch = min(1, max(0, (0.99 - amount) / 0.15))
+        let halfHeight = 7 * pinch
+        let middle = CGFloat(10)
+        return Path { path in
+            guard length > 0, pinch > 0, amount > 0.5 else { return }
+            path.move(to: CGPoint(x: left, y: middle - halfHeight))
+            path.addQuadCurve(to: CGPoint(x: right, y: middle - halfHeight),
+                              control: CGPoint(x: left + length / 2, y: middle + halfHeight * 0.20))
+            path.addLine(to: CGPoint(x: right, y: middle + halfHeight))
+            path.addQuadCurve(to: CGPoint(x: left, y: middle + halfHeight),
+                              control: CGPoint(x: left + length / 2, y: middle - halfHeight * 0.20))
+            path.closeSubpath()
+        }
+        .fill(.primary.opacity(0.08))
+        .frame(width: width, height: middle * 2)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 private enum SidebarSection: Hashable {
     case suggested, recent, all, letter(String), hidden, search
+}
+
+private struct SidebarRowStyle: ButtonStyle {
+    var canHighlight: () -> Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        Highlight(label: configuration.label, canHighlight: canHighlight)
+    }
+
+    private struct Highlight: View {
+        let label: Configuration.Label
+        let canHighlight: () -> Bool
+        @State private var hovered = false
+
+        var body: some View {
+            label
+                .background(.primary.opacity(hovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 7))
+                .onHover { hovered = $0 && canHighlight() }
+        }
+    }
 }
 
 private enum SidebarEntry: Identifiable {

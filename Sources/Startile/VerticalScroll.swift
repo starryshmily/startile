@@ -1,20 +1,16 @@
+import Observation
 import SwiftUI
 
 /// An overlay scrollbar whose visibility follows this scroll view rather than
 /// the system-wide "Always show scroll bars" setting.
 struct VerticalScroll<Content: View>: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var proximityWidth: CGFloat = 17
     var edgeScroll: Int = 0
+    var fadesTop = false
     @ViewBuilder let content: () -> Content
     @State private var position = ScrollPosition()
-    @State private var metrics = ScrollMetrics()
-    @State private var hovered = false
-    @State private var viewportWidth: CGFloat = 0
-    @State private var scrolling = false
-    @State private var dragStart: CGFloat?
-    @State private var hideTask: Task<Void, Never>?
-    @State private var hideDeadline = ContinuousClock.now
+    @State private var indicator = ScrollIndicatorState()
+    @State private var isScrolled = false
 
     var body: some View {
         ScrollView(.vertical) {
@@ -22,78 +18,153 @@ struct VerticalScroll<Content: View>: View {
                 .background { NativeScrollerSuppressor().frame(width: 0, height: 0).allowsHitTesting(false) }
         }
             .scrollIndicators(.never)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { indicator.viewportWidth = $0 }
             .onContinuousHover { phase in
                 switch phase {
                 case .active(let point):
-                    hovered = point.x >= max(0, viewportWidth - proximityWidth) && point.x <= viewportWidth
-                case .ended: hovered = false
+                    let width = indicator.viewportWidth
+                    indicator.setHovered(point.x >= max(0, width - proximityWidth) && point.x <= width)
+                case .ended: indicator.setHovered(false)
                 }
             }
             .scrollPosition($position)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                fadesTop && geometry.contentOffset.y + geometry.contentInsets.top > 1
+            } action: { _, scrolled in isScrolled = scrolled }
             .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
                 ScrollMetrics(content: geometry.contentSize.height, viewport: geometry.containerSize.height,
                               offset: max(0, geometry.contentOffset.y + geometry.contentInsets.top))
-            } action: { old, current in
-                metrics = current
-                if abs(old.offset - current.offset) > 0.25 { showDuringScroll() }
+            } action: { _, current in
+                indicator.update(current)
             }
             .onScrollPhaseChange { _, phase in
-                if phase != .idle { showDuringScroll() }
+                if phase != .idle { indicator.showDuringScroll() }
             }
+            .modifier(ScrollTopMask(enabled: fadesTop, scrolled: isScrolled))
             .overlay(alignment: .trailing) {
-                if metrics.range > 1 { scrollbar }
+                ScrollIndicator(state: indicator, width: proximityWidth) { position.scrollTo(y: $0) }
             }
             .task(id: edgeScroll) {
                 guard edgeScroll != 0 else { return }
                 while !Task.isCancelled {
+                    let metrics = indicator.metrics
                     let next = min(metrics.range, max(0, metrics.offset + CGFloat(edgeScroll) * 14))
                     if next != metrics.offset { position.scrollTo(y: next) }
                     do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
                 }
             }
-            .onDisappear {
-                hideTask?.cancel()
-                hideTask = nil
-                hovered = false
-                scrolling = false
-                dragStart = nil
+            .onDisappear { indicator.reset() }
+    }
+}
+
+private struct ScrollTopMask: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let enabled: Bool
+    let scrolled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.mask {
+                ScrollTopGradient(isFaded: scrolled)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: scrolled)
             }
-    }
-
-    private var scrollbar: some View {
-        GeometryReader { proxy in
-            let track = max(1, proxy.size.height - 12)
-            let thumb = min(track, max(28, track * metrics.viewport / max(1, metrics.content)))
-            let travel = max(1, track - thumb)
-            let offset = min(1, metrics.offset / metrics.range) * travel
-            Color.clear
-                .overlay(alignment: .topTrailing) {
-                    Capsule()
-                        .fill(.primary.opacity(hovered || dragStart != nil ? 0.50 : 0.36))
-                        .frame(width: 7, height: thumb)
-                        .padding(.horizontal, 4)
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                            .onChanged { value in
-                                if dragStart == nil { dragStart = metrics.offset }
-                                guard let dragStart else { return }
-                                let next = dragStart + value.translation.height / travel * metrics.range
-                                position.scrollTo(y: min(metrics.range, max(0, next)))
-                            }
-                            .onEnded { _ in dragStart = nil; showDuringScroll() })
-                        .offset(y: 6 + offset)
-                        .opacity(hovered || scrolling || dragStart != nil ? 1 : 0)
-                        .allowsHitTesting(hovered || scrolling || dragStart != nil)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovered || scrolling || dragStart != nil)
-                        .accessibilityHidden(true)
-                }
+        } else {
+            content
         }
-        .frame(width: proximityWidth)
-        .allowsHitTesting(hovered || scrolling || dragStart != nil)
+    }
+}
+
+struct ScrollTopGradient: View {
+    let isFaded: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            LinearGradient(stops: [
+                .init(color: .black.opacity(isFaded ? 0 : 1), location: 0),
+                .init(color: .black.opacity(isFaded ? 0.17 : 1), location: 0.22),
+                .init(color: .black.opacity(isFaded ? 0.57 : 1), location: 0.51),
+                .init(color: .black.opacity(isFaded ? 0.91 : 1), location: 0.79),
+                .init(color: .black, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+            .frame(height: 44)
+            Rectangle().fill(.black)
+        }
+    }
+}
+
+private struct ScrollIndicator: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let state: ScrollIndicatorState
+    let width: CGFloat
+    let scrollTo: (CGFloat) -> Void
+    @State private var dragStart: CGFloat?
+
+    var body: some View {
+        let metrics = state.metrics
+        let visible = state.hovered || state.scrolling || dragStart != nil
+        if metrics.range > 1 {
+            GeometryReader { proxy in
+                let track = max(1, proxy.size.height - 12)
+                let thumb = min(track, max(28, track * metrics.viewport / max(1, metrics.content)))
+                let travel = max(1, track - thumb)
+                let offset = min(1, metrics.offset / metrics.range) * travel
+                Color.clear
+                    .overlay(alignment: .topTrailing) {
+                        Capsule()
+                            .fill(.primary.opacity(state.hovered || dragStart != nil ? 0.50 : 0.36))
+                            .frame(width: 7, height: thumb)
+                            .padding(.horizontal, 4)
+                            .contentShape(Rectangle())
+                            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                                .onChanged { value in
+                                    if dragStart == nil { dragStart = state.metrics.offset }
+                                    guard let dragStart else { return }
+                                    let next = dragStart + value.translation.height / travel * metrics.range
+                                    scrollTo(min(metrics.range, max(0, next)))
+                                }
+                                .onEnded { _ in dragStart = nil; state.showDuringScroll() })
+                            .offset(y: 6 + offset)
+                    }
+            }
+            .frame(width: width)
+            .opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: visible)
+            .accessibilityHidden(true)
+            .onDisappear { dragStart = nil }
+        }
+    }
+}
+
+/// Scroll offsets are observed only by the indicator, so scrolling does not
+/// invalidate the scroll view's content.
+@MainActor @Observable
+private final class ScrollIndicatorState {
+    private(set) var metrics = ScrollMetrics()
+    private(set) var hovered = false
+    private(set) var scrolling = false
+    @ObservationIgnored var viewportWidth: CGFloat = 0
+    @ObservationIgnored private var hideTask: Task<Void, Never>?
+    @ObservationIgnored private var hideDeadline = ContinuousClock.now
+
+    func setHovered(_ value: Bool) {
+        if hovered != value { hovered = value }
     }
 
-    private func showDuringScroll() {
+    func update(_ current: ScrollMetrics) {
+        let moved = abs(metrics.offset - current.offset) > 0.25
+        metrics = current
+        if moved { showDuringScroll() }
+    }
+
+    func reset() {
+        hideTask?.cancel()
+        hideTask = nil
+        hovered = false
+        scrolling = false
+    }
+
+    func showDuringScroll() {
         hideDeadline = ContinuousClock.now + .milliseconds(850)
         guard hideTask == nil else { return }
         scrolling = true

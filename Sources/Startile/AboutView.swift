@@ -5,6 +5,7 @@ struct AboutView: View {
     let openHelp: () -> Void
     @State private var update: UpdateStatus = .idle
     @State private var checkTask: Task<Void, Never>?
+    @State private var package: ReleaseInfo.Download?
 
     var body: some View {
         HStack(spacing: 13) {
@@ -24,22 +25,25 @@ struct AboutView: View {
 
         Section("帮助与更新") {
             LabeledContent {
-                Button("打开帮助…", action: openHelp)
-            } label: {
-                Label("使用指南", systemImage: "questionmark.circle")
-            }
-            LabeledContent {
                 Link("反馈与建议…", destination: ReleaseInfo.feedback)
             } label: {
                 Label("意见反馈", systemImage: "bubble.left")
             }
             LabeledContent {
+                actionButton("打开帮助", action: openHelp)
+            } label: {
+                Label("使用指南", systemImage: "questionmark.circle")
+            }
+            LabeledContent {
                 HStack(spacing: 9) {
-                    if update == .checking {
-                        ProgressView().controlSize(.small).accessibilityLabel("正在检查更新")
+                    if update.busy {
+                        ProgressView().controlSize(.small).accessibilityLabel(update.text ?? "正在检查更新")
                     }
-                    Button("检查更新", action: check)
-                        .disabled(update == .checking)
+                    if let package, !update.busy {
+                        actionButton("安装更新") { install(package) }
+                    } else {
+                        actionButton("检查更新", action: check).disabled(update.busy)
+                    }
                 }
             } label: {
                 Label("软件更新", systemImage: "arrow.down.circle")
@@ -55,8 +59,12 @@ struct AboutView: View {
             }
         }
         .onDisappear {
-            checkTask?.cancel()
-            if update == .checking { update = .idle }
+            if update != .installing {
+                checkTask?.cancel()
+                package?.discard()
+                package = nil
+                update = .idle
+            }
         }
 
         Section("支持 Startile") {
@@ -85,13 +93,24 @@ struct AboutView: View {
         }
     }
 
+    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).frame(minWidth: 66)
+        }
+    }
+
     private func check() {
         update = .checking
         checkTask = Task { @MainActor in
             do {
-                let version = try await ReleaseInfo.checkForUpdate()
+                let release = try await ReleaseInfo.checkForUpdate()
                 guard !Task.isCancelled else { return }
-                update = version.map { .available($0.text) } ?? .current
+                guard let release else { update = .current; return }
+                update = .downloading(release.version.text)
+                let download = try await ReleaseInfo.download(release)
+                guard !Task.isCancelled else { download.discard(); return }
+                package = download
+                update = .ready(release.version.text)
             } catch {
                 guard !Task.isCancelled else { return }
                 update = .failed((error as? ReleaseInfo.CheckError)?.localizedDescription
@@ -100,21 +119,44 @@ struct AboutView: View {
         }
     }
 
+    private func install(_ download: ReleaseInfo.Download) {
+        update = .installing
+        checkTask = Task { @MainActor in
+            defer { download.discard(); package = nil }
+            do {
+                try await ReleaseInfo.install(download, at: Bundle.main.bundleURL)
+                download.discard()
+                NSApp.terminate(nil)
+            } catch {
+                update = .failed(error.localizedDescription)
+            }
+        }
+    }
+
     private enum UpdateStatus: Equatable {
-        case idle, checking, current, available(String), failed(String)
+        case idle, checking, current, downloading(String), ready(String), installing, failed(String)
+
+        var busy: Bool {
+            switch self {
+            case .checking, .downloading, .installing: true
+            default: false
+            }
+        }
 
         var text: String? {
             switch self {
             case .idle, .checking: nil
             case .current: "已是最新版（\(ReleaseInfo.version)）。"
-            case .available(let version): "发现新版本 \(version)。"
+            case .downloading(let version): "正在下载 \(version)…"
+            case .ready(let version): "\(version) 已下载，安装后会重新打开 Startile。"
+            case .installing: "正在安装更新…"
             case .failed(let message): message
             }
         }
 
         var showsReleases: Bool {
             switch self {
-            case .available, .failed: true
+            case .failed: true
             default: false
             }
         }

@@ -8,6 +8,16 @@ enum PanelBackground: String, CaseIterable {
     var defaultIntensity: Double { self == .frosted ? 0.64 : 0.55 }
 }
 
+struct PanelHeightDraft {
+    var top: Int
+    var bottom: Int
+    let maximumInset: Int
+    let defaultTop: Int
+
+    var heightRangeForTop: ClosedRange<Int> { 0...max(0, maximumInset - bottom) }
+    var heightRangeForBottom: ClosedRange<Int> { 0...max(0, maximumInset - top) }
+}
+
 @MainActor @Observable
 final class LauncherState {
     let board = TileBoard()
@@ -55,7 +65,12 @@ final class LauncherState {
         var bottom: CGFloat = 0
     }
     var revealCorner: HotCorner = .bottomLeft
-    var query = ""
+    var query = "" {
+        didSet { if oldValue != query { searchSelection = nil } }
+    }
+    var searchSelection: String?
+    var layoutUndoRevision = 0
+    @ObservationIgnored var searchIsFocused = false
     var editing = false { didSet { resizeWindow?() } }
     var background = PanelBackground(rawValue: UserDefaults.standard.string(forKey: "startile.background") ?? "") ?? .frosted {
         didSet { defaults.set(background.rawValue, forKey: "startile.background") }
@@ -75,6 +90,8 @@ final class LauncherState {
     @ObservationIgnored var canPageSwipe: (() -> Bool)?
     @ObservationIgnored var openSettings: (() -> Void)?
     @ObservationIgnored var openHelp: (() -> Void)?
+    @ObservationIgnored var beginHeightPreview: (() -> Void)?
+    var panelHeightDraft: PanelHeightDraft?
     var settingsCategory = SettingsView.Category.appearance
     var error: String?
     var renameRequest: UUID?
@@ -135,6 +152,31 @@ final class LauncherState {
     }
 
     var shownApps: [AppItem] { library.visible(apps, search: query) }
+
+    func navigateSearch(by step: Int) -> Bool {
+        guard searchIsFocused, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let results = shownApps
+        guard !results.isEmpty else { return false }
+        let index = results.firstIndex { $0.id == searchSelection }
+        let next = index.map { min(results.count - 1, max(0, $0 + step)) } ?? (step > 0 ? 0 : results.count - 1)
+        searchSelection = results[next].id
+        return true
+    }
+
+    func openSearchResult() {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let results = shownApps
+        if let app = results.first(where: { $0.id == searchSelection }) ?? results.first { launch(app) }
+    }
+
+    func undoBoardLayout() {
+        guard requireUnlocked() else { return }
+        cancelPageMotion()
+        if board.undoLayout() {
+            layoutUndoRevision += 1
+            resizeWindow?()
+        }
+    }
 
     var groups: [GroupPlacement] { board.placements(options: options) }
 

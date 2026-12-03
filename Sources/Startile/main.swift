@@ -32,7 +32,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var windowScreen: NSScreen?
     private var wantsPanel = false
     private var transitionID = UUID()
-    private var resizeStart: (frame: CGRect, mouse: CGFloat)?
+    private var heightBeforePreview: PanelHeightDraft?
     private static let minimumHeight: CGFloat = 290
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -43,13 +43,12 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
-        let host = NSHostingView(rootView: TileHomeView(state: state) { [weak self] top, finished in
-            self?.resizeEdge(top: top, finished: finished)
-        })
+        let host = NSHostingView(rootView: TileHomeView(state: state))
         host.sizingOptions = []
         panel.contentView = host
         state.openSettings = { [weak self] in self?.showSettings() }
         state.openHelp = { [weak self] in self?.showHelp() }
+        state.beginHeightPreview = { [weak self] in self?.beginHeightPreview() }
         state.resizeWindow = { [weak self] in self?.fitWindow() }
         state.configureTrigger = { [weak self] in self?.registerTriggers() }
         state.close = { [weak self] in self?.hide() }
@@ -58,6 +57,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let commands = NSMenu()
         commands.addItem(withTitle: "关于 Startile", action: #selector(showAbout), keyEquivalent: "")
         commands.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",")
+        commands.addItem(withTitle: "撤销布局操作", action: #selector(undoLayout), keyEquivalent: "z")
         commands.addItem(withTitle: "退出 Startile", action: #selector(quit), keyEquivalent: "q")
         commands.items.forEach { $0.target = self }
         let appMenu = NSMenu()
@@ -88,7 +88,10 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return consumed ? nil : event
         }
         shortcutRecorderMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let consumed = MainActor.assumeIsolated { self?.recordShortcut(event) ?? false }
+            let consumed = MainActor.assumeIsolated {
+                guard let self else { return false }
+                return self.recordShortcut(event) || self.navigateSearch(event)
+            }
             return consumed ? nil : event
         }
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
@@ -215,6 +218,29 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc private func quit() { NSApp.terminate(nil) }
 
+    @objc private func undoLayout() {
+        guard NSApp.modalWindow == nil, let window = NSApp.keyWindow else { return }
+        if let editor = window.firstResponder as? NSTextView, editor.isEditable {
+            if editor.undoManager?.canUndo == true, window !== panel || !state.searchIsFocused || !state.query.isEmpty {
+                editor.undoManager?.undo()
+                return
+            }
+            if window !== panel || !state.searchIsFocused { return }
+        }
+        if window === panel { state.undoBoardLayout() }
+    }
+
+    private func navigateSearch(_ event: NSEvent) -> Bool {
+        guard event.window === panel, NSApp.modalWindow == nil,
+              event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+              (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+        switch Int(event.keyCode) {
+        case kVK_UpArrow: return state.navigateSearch(by: -1)
+        case kVK_DownArrow: return state.navigateSearch(by: 1)
+        default: return false
+        }
+    }
+
     private var shouldAnimate: Bool {
         state.animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
@@ -229,8 +255,10 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let comingFromHidden = !panel.isVisible
         transitionID = UUID()
         wantsPanel = true
-        let mouse = NSEvent.mouseLocation
-        windowScreen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        if comingFromHidden || windowScreen == nil {
+            let mouse = NSEvent.mouseLocation
+            windowScreen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
+        }
         let animated = shouldAnimate
         cornerInFlight = animated
         fitWindow(force: true)
@@ -252,7 +280,6 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } completion: { [weak self] in
                     guard let self, self.wantsPanel, self.transitionID == current else { return }
                     self.cornerInFlight = false
-                    self.fitWindow()
                     self.panel.ignoresMouseEvents = false
                 }
             }
@@ -278,7 +305,6 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let outsideClick { NSEvent.removeMonitor(outsideClick); self.outsideClick = nil }
         if shouldAnimate, state.revealProgress > 0 {
             cornerInFlight = true
-            fitWindow(force: true)
             withAnimation(.timingCurve(0.36, 0.02, 0.79, 0.32, duration: 0.32)) {
                 state.revealProgress = 0
             } completion: { [weak self] in
@@ -297,17 +323,20 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         resetSwipe()
         ignoresHorizontalMomentum = false
         cornerInFlight = false
-        state.revealInsets = .init()
-        state.revealScreenOffset = .zero
         state.query = ""
         state.editing = false
     }
 
     func windowWillClose(_ notification: Notification) {
         if let window = notification.object as? NSWindow, window === preferences {
+            saveHeightPreview()
             state.library.deepRevealed = false
             state.recordingShortcut = false
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        saveHeightPreview()
     }
 
     @objc private func showAbout() {
@@ -347,7 +376,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func fitWindow(force: Bool = false) {
-        guard (force || panel.isVisible), let screen = windowScreen else { return }
+        guard (force || (wantsPanel && panel.isVisible)), let screen = windowScreen else { return }
         let available = screen.visibleFrame.insetBy(dx: 12, dy: 12)
         // Use logical display size for the automatic styling preset.
         let radius = min(28, max(18, Int((screen.frame.width / 64).rounded())))
@@ -356,35 +385,55 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let footprint = state.board.referenceWidth(options: state.options)
         let minimumBoard: CGFloat = 165
         let width = min(available.width, max(360, sidebar + max(minimumBoard, footprint) + TileHomeView.padding * 2))
-        let defaults = UserDefaults.standard
-        let topInset = defaults.object(forKey: "startile.panelTop") as? Double ?? Double(available.height * 0.13)
-        let bottomInset = defaults.double(forKey: "startile.panelBottom")
+        let insets = state.panelHeightDraft ?? heightDraft(for: available)
         let minimum = min(Self.minimumHeight, available.height)
-        let bottom = available.minY + min(max(0, bottomInset), available.height - minimum)
-        let top = max(bottom + minimum, available.maxY - min(max(0, topInset), available.height))
-        let left = cornerInFlight ? max(0, available.minX - screen.frame.minX) : 0
-        let below = cornerInFlight ? max(0, bottom - screen.frame.minY) : 0
-        state.revealInsets = .init(leading: left, bottom: below)
-        state.revealScreenOffset = CGSize(width: -left, height: below)
-        panel.setFrame(CGRect(x: available.minX - left, y: bottom - below, width: width + left,
-                              height: top - bottom + below), display: true)
+        let bottom = available.minY + min(CGFloat(insets.bottom), available.height - minimum)
+        let top = max(bottom + minimum, available.maxY - CGFloat(insets.top))
+        // Keep the transparent space to the screen corner in the window for its
+        // entire visible lifetime. Resizing it at either animation boundary
+        // would temporarily put the SwiftUI layout and window frame out of sync.
+        let left = max(0, available.minX - screen.frame.minX)
+        let below = max(0, bottom - screen.frame.minY)
+        let revealOffset = CGSize(width: -left, height: below)
+        if state.revealScreenOffset != revealOffset {
+            state.revealInsets = .init(leading: left, bottom: below)
+            state.revealScreenOffset = revealOffset
+        }
+        let frame = CGRect(x: available.minX - left, y: bottom - below, width: width + left,
+                           height: top - bottom + below)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
 
-    private func resizeEdge(top: Bool, finished: Bool) {
+    private func heightDraft(for available: CGRect) -> PanelHeightDraft {
+        let maximum = max(0, Int(available.height - Self.minimumHeight))
+        let defaultTop = min(maximum, Int((available.height * 0.13).rounded()))
+        let defaults = UserDefaults.standard
+        let bottom = min(maximum, max(0, defaults.integer(forKey: "startile.panelBottom")))
+        let top = defaults.object(forKey: "startile.panelTop") == nil ? defaultTop : defaults.integer(forKey: "startile.panelTop")
+        return PanelHeightDraft(top: min(maximum - bottom, max(0, top)), bottom: bottom,
+                                maximumInset: maximum, defaultTop: defaultTop)
+    }
+
+    private func beginHeightPreview() {
+        if !wantsPanel { show() }
         guard let available = windowScreen?.visibleFrame.insetBy(dx: 12, dy: 12) else { return }
-        let mouse = NSEvent.mouseLocation.y
-        if resizeStart == nil { resizeStart = (panel.frame, mouse) }
-        guard let start = resizeStart else { return }
-        let minimum = min(Self.minimumHeight, available.height)
-        let offset = mouse - start.mouse
-        let bottom = top ? start.frame.minY : min(start.frame.maxY - minimum, max(available.minY, start.frame.minY + offset))
-        let ceiling = top ? max(start.frame.minY + minimum, min(available.maxY, start.frame.maxY + offset)) : start.frame.maxY
-        panel.setFrame(CGRect(x: panel.frame.minX, y: bottom, width: panel.frame.width, height: ceiling - bottom), display: true)
-        if finished {
-            resizeStart = nil
-            UserDefaults.standard.set(Double(available.maxY - ceiling), forKey: "startile.panelTop")
-            UserDefaults.standard.set(Double(bottom - available.minY), forKey: "startile.panelBottom")
+        if state.panelHeightDraft == nil {
+            let draft = heightDraft(for: available)
+            heightBeforePreview = draft
+            state.panelHeightDraft = draft
         }
+        if let preferences {
+            panel.order(.below, relativeTo: preferences.windowNumber)
+            preferences.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func saveHeightPreview() {
+        guard let draft = state.panelHeightDraft, let previous = heightBeforePreview else { return }
+        if draft.top != previous.top { UserDefaults.standard.set(draft.top, forKey: "startile.panelTop") }
+        if draft.bottom != previous.bottom { UserDefaults.standard.set(draft.bottom, forKey: "startile.panelBottom") }
+        heightBeforePreview = nil
+        state.panelHeightDraft = nil
     }
 }
 

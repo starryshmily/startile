@@ -192,11 +192,37 @@ final class AppLibrary {
 
     func visible(_ apps: [AppItem], search: String) -> [AppItem] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return apps.filter { app in
-            if term.isEmpty { return hidden[app.id] == nil }
-            return hidden[app.id] != .deep
-                && (app.searchNames.contains { $0.contains(term) } || app.pinyinKeys.contains { $0.contains(term) })
+        guard !term.isEmpty else { return apps.filter { hidden[$0.id] == nil } }
+        let letters = term.filter { !$0.isWhitespace }
+        let matches = apps.enumerated().compactMap { index, app -> (app: AppItem, tier: Int, gaps: Int, index: Int)? in
+            guard hidden[app.id] != .deep else { return nil }
+            let keys = app.searchNames + app.pinyinKeys
+            if keys.contains(term) { return (app, 0, 0, index) }
+            if keys.contains(where: { $0.hasPrefix(term) }) { return (app, 1, 0, index) }
+            if keys.contains(where: { $0.contains(term) }) { return (app, 2, 0, index) }
+            guard letters.count >= 2,
+                  let gaps = keys.lazy.compactMap({ Self.fuzzyGaps(in: $0, matching: letters) }).min()
+            else { return nil }
+            return (app, 3, gaps, index)
         }
+        return matches.sorted {
+            (hidden[$0.app.id] == .normal ? 1 : 0, $0.tier, $0.gaps, $0.index)
+                < (hidden[$1.app.id] == .normal ? 1 : 0, $1.tier, $1.gaps, $1.index)
+        }.map(\.app)
+    }
+
+    private static func fuzzyGaps(in name: String, matching letters: String) -> Int? {
+        var nextLetter = letters.startIndex
+        var gaps = 0
+        for character in name {
+            if character == letters[nextLetter] {
+                letters.formIndex(after: &nextLetter)
+                if nextLetter == letters.endIndex { return gaps }
+            } else if nextLetter != letters.startIndex {
+                gaps += 1
+            }
+        }
+        return nil
     }
 
     func sections(_ apps: [AppItem]) -> [AppListSection] {
