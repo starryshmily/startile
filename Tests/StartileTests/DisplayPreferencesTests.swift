@@ -29,6 +29,22 @@ struct DisplayPreferencesTests {
         #expect(try JSONDecoder().decode(BoardOptions.self, from: JSONEncoder().encode(options)) == options)
     }
 
+    @Test func iconProportionOnlyScalesContentsOfMultiCellTiles() {
+        let baseline = BoardOptions()
+        var options = baseline
+        let single = TileSpan(columns: 1, rows: 1)
+        let wide = TileSpan(columns: 2, rows: 1)
+        for value in [0, 40, 100] {
+            options.iconRatio = value
+            #expect(options.tileIconProportion(for: single) == 1)
+            #expect(options.tileIconProportion(for: wide) == options.contentIconProportion)
+            #expect(options.hasSameLayoutGeometry(as: baseline))
+        }
+        options.tileSize = 62
+        #expect(!options.hasSameLayoutGeometry(as: baseline))
+        #expect(options.tileIconProportion(for: single) == 1)
+    }
+
     @Test func directNumericEntryRejectsInvalidAndOutsideValues() {
         #expect(SettingNumber.validated("  175 ", in: 160...340) == 175)
         #expect(SettingNumber.validated("340", in: 160...340) == 340)
@@ -56,8 +72,8 @@ struct DisplayPreferencesTests {
         var options = try JSONDecoder().decode(BoardOptions.self, from: data)
         #expect(!options.appIconColorEnabled)
         #expect(options.customTileCornerRadius == nil)
-        #expect(options.tileCornerRadius(shortSide: 42) == 9)
-        #expect(options.tileCornerRadius(shortSide: 100) == 9)
+        #expect(options.tileCornerRadius(shortSide: 42) == 14)
+        #expect(options.tileCornerRadius(shortSide: 100) == 14)
         options.appIconColorEnabled = true
         options.tileCornerRadius = 30
         #expect(options.tileCornerRadius(shortSide: 42) == 21)
@@ -68,6 +84,20 @@ struct DisplayPreferencesTests {
         options.customTileCornerRadius = nil
         options.appIconColorEnabled = false
         #expect(options == BoardOptions())
+    }
+
+    @Test func folderAppNamesKeepTheOldPreferenceAndCanBeChangedIndependently() throws {
+        let data = Data(#"{"columns":3,"groupGap":24,"tileGap":8,"sidebarVisible":true,"sidebarWidth":236,"hidesAppTileNames":true}"#.utf8)
+        var options = try JSONDecoder().decode(BoardOptions.self, from: data)
+        #expect(!options.folderAppNamesVisible)
+        options.appTileNamesVisible = true
+        #expect(!options.folderAppNamesVisible)
+        options.folderAppNamesVisible = true
+        options.appTileNamesVisible = false
+        #expect(options.folderAppNamesVisible)
+        let restored = try JSONDecoder().decode(BoardOptions.self, from: JSONEncoder().encode(options))
+        #expect(restored.folderAppNamesVisible)
+        #expect(!restored.appTileNamesVisible)
     }
 
     @Test func appIconColorIgnoresTransparentPaddingAndChoosesReadableText() throws {
@@ -139,6 +169,166 @@ struct DisplayPreferencesTests {
         #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 0)
     }
 
+    @Test func tileArtworkRetainsABroadMarkThatMeetsBothSidesOfItsPlate() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            NSColor(white: 0.14, alpha: 1).setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 8, dy: 8), xRadius: 19, yRadius: 19).fill()
+            NSColor.white.setStroke()
+            let mark = NSBezierPath()
+            mark.move(to: CGPoint(x: 8, y: 60))
+            for point in [CGPoint(x: 35, y: 60), CGPoint(x: 80, y: 102),
+                          CGPoint(x: 125, y: 60), CGPoint(x: 152, y: 60)] {
+                mark.line(to: point)
+            }
+            mark.lineWidth = 8
+            mark.stroke()
+            return true
+        }
+        let glyph = try #require(TileIconArtwork.make(icon)?.foreground)
+        let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect((rep.colorAt(x: 10, y: 99)?.alphaComponent ?? 0) > 0.95)
+        #expect((rep.colorAt(x: 149, y: 99)?.alphaComponent ?? 0) > 0.95)
+        #expect(rep.colorAt(x: 22, y: 78)?.alphaComponent == 0)
+    }
+
+    @Test func tileArtworkRemovesAThinPlateHighlightWithoutErasingTheMark() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            NSColor(srgbRed: 0.12, green: 0.24, blue: 0.91, alpha: 1).setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 8, dy: 8), xRadius: 19, yRadius: 19).fill()
+            NSColor.white.setFill()
+            CGRect(x: 54, y: 151, width: 42, height: 1).fill()
+            CGRect(x: 56, y: 62, width: 48, height: 36).fill()
+            return true
+        }
+        let artwork = try #require(TileIconArtwork.make(icon))
+        let glyph = try #require(artwork.foreground)
+        let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect(rep.colorAt(x: 74, y: 8)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 1)
+    }
+
+    @Test func neutralPlateWithColoredEdgeDetailsKeepsTheBadgeWithoutThePlate() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            let plate = NSBezierPath(roundedRect: rect.insetBy(dx: 8, dy: 8), xRadius: 20, yRadius: 20)
+            NSGraphicsContext.saveGraphicsState()
+            plate.addClip()
+            NSColor(white: 0.96, alpha: 1).setFill()
+            rect.fill()
+            NSColor.systemBlue.setFill()
+            NSBezierPath(ovalIn: CGRect(x: -7, y: -7, width: 58, height: 58)).fill()
+            NSColor(white: 0.96, alpha: 1).setFill()
+            CGRect(x: 19, y: 19, width: 3, height: 14).fill()
+            NSColor.systemRed.setFill()
+            CGRect(x: 56, y: 143, width: 28, height: 9).fill()
+            NSColor.systemGreen.setFill()
+            CGRect(x: 84, y: 143, width: 28, height: 9).fill()
+            NSColor.systemPurple.setFill()
+            NSBezierPath(ovalIn: CGRect(x: 57, y: 57, width: 46, height: 46)).fill()
+            CGRect(x: 43, y: 43, width: 4, height: 4).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            return true
+        }
+        let artwork = try #require(TileIconArtwork.make(icon))
+        let glyph = try #require(artwork.foreground)
+        let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect(artwork.edgeToEdge == nil)
+        #expect(artwork.hasEdgeDetails)
+        let badge = try #require(artwork.edgeBadges.first)
+        #expect(artwork.edgeBadges.count == 1)
+        #expect(badge.anchor == .bottomLeft)
+        let badgeBitmap = try #require(badge.image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let badgeRep = NSBitmapImageRep(cgImage: badgeBitmap)
+        let keepsLetter = (0..<badgeRep.pixelsHigh).contains { y in
+            (0..<badgeRep.pixelsWide).contains { x in
+                guard let color = badgeRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return color.alphaComponent > 0.95 && color.redComponent > 0.9 && color.greenComponent > 0.9
+            }
+        }
+        #expect(keepsLetter)
+        #expect(rep.colorAt(x: 15, y: 133)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 20, y: 133)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 44, y: 115)?.alphaComponent == 1)
+        #expect(rep.colorAt(x: 122, y: 132)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 1)
+    }
+
+    @Test func neutralIconKeepsDarkArtworkNearTheSides() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            NSColor(srgbRed: 0.82, green: 0.82, blue: 0.82, alpha: 1).setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 16, dy: 16), xRadius: 23, yRadius: 23).fill()
+            NSColor.darkGray.setFill()
+            CGRect(x: 29, y: 50, width: 28, height: 60).fill()
+            CGRect(x: 103, y: 50, width: 28, height: 60).fill()
+            CGRect(x: 29, y: 67, width: 102, height: 26).fill()
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: CGRect(x: 60, y: 60, width: 40, height: 40)).fill()
+            return true
+        }
+        let glyph = try #require(TileIconArtwork.make(icon)?.foreground)
+        let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect((rep.colorAt(x: 32, y: 80)?.alphaComponent ?? 0) > 0.95)
+        #expect(rep.colorAt(x: 22, y: 80)?.alphaComponent == 0)
+    }
+
+    @Test func compactEdgeTabStaysOnItsEdgeAcrossTileSizes() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            NSColor.systemOrange.setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 8, dy: 8), xRadius: 19, yRadius: 19).fill()
+            NSColor.black.setFill()
+            CGRect(x: 90, y: 126, width: 27, height: 26).fill()
+            CGRect(x: 50, y: 8, width: 44, height: 4).fill()
+            NSColor.white.setFill()
+            CGRect(x: 58, y: 60, width: 44, height: 44).fill()
+            return true
+        }
+        let artwork = try #require(TileIconArtwork.make(icon))
+        let badge = try #require(artwork.edgeBadges.first)
+        #expect(artwork.edgeBadges.count == 1)
+        guard case .top(let fraction) = badge.anchor else {
+            Issue.record("Expected the compact tab to attach to the top edge")
+            return
+        }
+        #expect(fraction > 0.6 && fraction < 0.72)
+        for size in [CGSize(width: 42, height: 42), CGSize(width: 42, height: 190), CGSize(width: 190, height: 42)] {
+            let frame = badge.frame(in: size, radius: 14)
+            #expect(frame.minY == 0)
+            #expect(frame.minX >= 14)
+            #expect(frame.maxX <= size.width - 14)
+        }
+    }
+
+    @Test func shadedSquareUsesFullArtworkWhenItsPlateCannotBeSeparatedReliably() throws {
+        let size = CGSize(width: 160, height: 160)
+        let icon = NSImage(size: size, flipped: false) { rect in
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 10, dy: 10), xRadius: 25, yRadius: 25).addClip()
+            NSColor(srgbRed: 0.42, green: 0.02, blue: 0.16, alpha: 1).setFill()
+            rect.fill()
+            NSColor(srgbRed: 0.68, green: 0.07, blue: 0.30, alpha: 1).setFill()
+            CGRect(x: 0, y: 70, width: 160, height: 24).fill()
+            NSColor(srgbRed: 0.95, green: 0.18, blue: 0.46, alpha: 1).setFill()
+            CGRect(x: 0, y: 94, width: 160, height: 66).fill()
+            NSColor.white.setFill()
+            CGRect(x: 51, y: 64, width: 58, height: 35).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            return true
+        }
+        let artwork = try #require(TileIconArtwork.make(icon)?.edgeToEdge)
+        let bitmap = try #require(artwork.image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect(rep.colorAt(x: 0, y: 0)?.alphaComponent == 1)
+        #expect((rep.colorAt(x: 80, y: 80)?.usingColorSpace(.sRGB)?.greenComponent ?? 0) > 0.95)
+        #expect(artwork.slices.map(\.size) == [
+            CGSize(width: 160, height: 1), CGSize(width: 160, height: 1),
+            CGSize(width: 1, height: 160), CGSize(width: 1, height: 160)
+        ] + Array(repeating: CGSize(width: 1, height: 1), count: 4))
+        #expect(!artwork.prefersDarkCaption)
+    }
+
     @Test func circularGradientRemovesNeutralBackingAndRim() throws {
         let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
             NSColor.white.setFill()
@@ -197,6 +387,11 @@ struct DisplayPreferencesTests {
         #expect(squareRep.colorAt(x: 0, y: 0)?.alphaComponent == 0)
         #expect(AppIcon.previewCornerRatio(squared) != nil)
         #expect((squareRep.colorAt(x: 80, y: 80)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.9)
+        let filled = AppIcon.croppedForFolderPreview(square, fillsTile: true)
+        let filledRep = NSBitmapImageRep(cgImage: try #require(filled.cgImage(forProposedRect: nil, context: nil, hints: nil)))
+        #expect(filledRep.colorAt(x: 0, y: filledRep.pixelsHigh / 2)?.alphaComponent == 1)
+        #expect(filledRep.colorAt(x: filledRep.pixelsWide - 1, y: filledRep.pixelsHigh / 2)?.alphaComponent == 1)
+        #expect(filledRep.colorAt(x: 0, y: 0)?.alphaComponent == 0)
         let circular = AppIcon.croppedForFolderPreview(circle)
         let circleRep = NSBitmapImageRep(cgImage: try #require(circular.cgImage(forProposedRect: nil, context: nil, hints: nil)))
         #expect(circleRep.colorAt(x: 0, y: 0)?.alphaComponent == 0)

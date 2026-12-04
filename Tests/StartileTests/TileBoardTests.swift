@@ -125,7 +125,7 @@ struct TileBoardTests {
         let board = TileBoard(defaults: defaults)
         let options = BoardOptions()
         #expect(!board.autoAlignApps)
-        #expect(board.placements(options: options)[0].tiles.first?.cell == TileCell(x: 3, y: 2))
+        #expect(board.placements(options: options)[0].tiles.first?.cell == TileCell(x: 3))
         #expect(board.placements(options: options)[1].tiles.last?.cell == TileCell(x: 1))
         #expect(board.placeTile("first", from: autoID, in: autoID, insertion: .before("second")))
         #expect(board.placements(options: options)[1].tiles.first?.cell == TileCell(x: 1))
@@ -222,15 +222,35 @@ extension TileBoardTests {
         #expect(updated.insertion(at: afterLast, excluding: "a") == .end)
     }
 
-    @Test func mixedSizeAutomaticLayoutKeepsReadingOrder() {
+    @Test func automaticLayoutPacksLargerTilesFirstAndBackfillsGapsInEqualSizeOrder() {
         let group = TileGroup(name: "测试", width: 4, tiles: [
-            BoardTile(id: "first"),
-            BoardTile(id: "wide", size: .wide),
-            BoardTile(id: "last", size: .small)
+            BoardTile(id: "small-first", size: .small),
+            BoardTile(id: "large", tileSpan: TileSpan(columns: 3, rows: 2)),
+            BoardTile(id: "medium"),
+            BoardTile(id: "small-second", size: .small),
+            BoardTile(id: "small-third", size: .small)
         ])
         let placement = GroupPlacement(group: group, tileGap: 8)
-        #expect(placement.tiles.map(\.id) == ["first", "wide", "last"])
-        #expect(placement.tiles[2].cell.y >= placement.tiles[1].cell.y)
+        #expect(placement.tiles.map(\.id) == ["large", "medium", "small-first", "small-second", "small-third"])
+        #expect(placement.tiles.map(\.cell) == [
+            TileCell(), TileCell(y: 2), TileCell(x: 3), TileCell(x: 3, y: 1), TileCell(x: 2, y: 2)
+        ])
+    }
+
+    @Test func compactGroupsFollowTheirOwnColumnHeights() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        board.addGroup(name: "工具", tiles: [BoardTile(id: "printer")])
+        board.addGroup(name: "Tall", tiles: [BoardTile(id: "tall", tileSpan: TileSpan(columns: 4, rows: 4))])
+        board.addGroup(name: "照片与视频")
+        board.addGroup(name: "Under Tall")
+        let options = BoardOptions(columns: 2, groupGap: 24)
+        let groups = board.placements(options: options)
+        #expect(groups[2].frame.minY == groups[0].frame.maxY + 24)
+        #expect(groups[3].frame.minY == groups[1].frame.maxY + 24)
+        #expect(groups[2].frame.minY < groups[3].frame.minY)
     }
 }
 
@@ -303,18 +323,18 @@ extension TileBoardTests {
         #expect(board.groups[0].tiles.isEmpty)
         let merged = try #require(board.groups[1].tiles.first)
         #expect(merged.id == folderID)
-        #expect(merged.position == TileCell(x: 1, y: 3))
+        #expect(merged.position == TileCell(x: 1))
         #expect(merged.size == .wide)
         #expect(merged.folder?.apps == ["app.target", "app.source"])
 
         #expect(!board.placeTile("app.source", from: second, fromFolder: merged.id, in: second,
-                                at: TileCell(x: 1, y: 3)))
+                                at: TileCell(x: 1)))
         #expect(board.groups[1].tiles.first?.folder?.apps.count == 2)
         #expect(board.placeTile("app.source", from: second, fromFolder: merged.id, in: first))
         #expect(board.groups[0].tiles.first?.id == "app.source")
         #expect(board.groups[1].tiles.first?.id == "app.target")
         #expect(board.groups[1].tiles.first?.folder == nil)
-        #expect(board.groups[1].tiles.first?.position == TileCell(x: 1, y: 3))
+        #expect(board.groups[1].tiles.first?.position == TileCell(x: 1))
         #expect(board.groups[1].tiles.first?.size == .wide)
     }
 
@@ -326,8 +346,8 @@ extension TileBoardTests {
         let placement = GroupPlacement(group: group, tileGap: 8)
         let folder = placement.frame(for: try #require(placement.tiles.first))
         let app = placement.frame(for: try #require(placement.tiles.last))
-        #expect(placement.tileForMerge(at: CGPoint(x: folder.minX + 10, y: folder.midY))?.id == "folder")
-        #expect(placement.tileForMerge(at: CGPoint(x: app.minX + 10, y: app.midY)) == nil)
+        #expect(placement.tileForMerge(at: CGPoint(x: folder.minX + 10, y: folder.midY), excluding: "other")?.id == "folder")
+        #expect(placement.tileForMerge(at: CGPoint(x: app.minX + 10, y: app.midY), excluding: "other") == nil)
         #expect(placement.insertionSeam(at: CGPoint(x: folder.maxX + 4, y: folder.midY), excluding: "other") == "app")
     }
 
@@ -343,8 +363,8 @@ extension TileBoardTests {
         let oldPlacement = try #require(board.placements(options: options).first)
         let tile = try #require(oldPlacement.tiles.first)
         let rect = oldPlacement.frame(for: tile)
-        #expect(oldPlacement.tileForMerge(at: CGPoint(x: rect.midX, y: rect.midY))?.id == tile.id)
-        #expect(oldPlacement.tileForMerge(at: CGPoint(x: rect.minX + 2, y: rect.midY)) == nil)
+        #expect(oldPlacement.tileForMerge(at: CGPoint(x: rect.midX, y: rect.midY), excluding: "other")?.id == tile.id)
+        #expect(oldPlacement.tileForMerge(at: CGPoint(x: rect.minX + 2, y: rect.midY), excluding: "other") == nil)
         board.updateGroup(id) { $0.width = 9 }
         #expect(board.placements(options: options).first!.frame.width > oldPlacement.frame.width)
     }

@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 struct AppItem: Identifiable, Hashable, Sendable {
     /// bundleID, or the file path for apps without one (e.g. Steam game shims).
@@ -118,7 +119,7 @@ enum AppScanner {
             name: name,
             searchNames: unique(names.map { $0.lowercased() }),
             pinyinKeys: unique(names.flatMap(Pinyin.keys(for:))),
-            category: info["LSApplicationCategoryType"] as? String, installedAt: installed
+            category: AppCategoryName.recommendationCategory(from: info), installedAt: installed
         )
     }
 
@@ -216,6 +217,20 @@ enum AppCategoryName {
             case .other: String(localized: "其他")
             }
         }
+
+        var pinKeywords: [String] {
+            switch self {
+            case .developer: ["开发", "编程", "代码", "developer", "development", "coding"]
+            case .utilities: ["实用工具", "常用工具", "系统", "utilities", "utility", "system"]
+            case .social: ["社交", "聊天", "通讯", "social", "chat", "messaging"]
+            case .productivity: ["效率", "办公", "财务", "商务", "office", "work", "productivity", "finance", "business"]
+            case .creativity: ["创意", "设计", "绘图", "creative", "design", "graphics"]
+            case .entertainment: ["娱乐", "游戏", "音乐", "entertainment", "games", "gaming", "music"]
+            case .photoVideo: ["照片", "摄影", "视频", "剪辑", "photo", "photography", "video", "editing"]
+            case .reading: ["阅读", "学习", "资讯", "新闻", "reading", "books", "news", "reference", "education"]
+            case .other: []
+            }
+        }
     }
 
     static func group(for category: String?) -> Group {
@@ -232,5 +247,59 @@ enum AppCategoryName {
         case "news", "reference", "education", "weather", "books", "magazines": return .reading
         default: return .other
         }
+    }
+
+    static func recommendationCategory(from info: [String: Any]) -> String? {
+        let declared = info["LSApplicationCategoryType"] as? String
+        if group(for: declared) != .other { return declared }
+
+        // Editors without an App Store category often declare which formats
+        // they own. Ignore formats registered only for viewing or alternate opening.
+        let documents = info["CFBundleDocumentTypes"] as? [[String: Any]] ?? []
+        var visualEditing = false
+        var videoEditing = false
+        for document in documents where document["CFBundleTypeRole"] as? String == "Editor" {
+            guard document["LSHandlerRank"] as? String != "Alternate" else { continue }
+            let types = document["LSItemContentTypes"] as? [String] ?? []
+            for identifier in types {
+                let type = UTType(identifier)
+                let words = identifier.lowercased().split { !$0.isLetter && !$0.isNumber }
+                visualEditing = visualEditing || type?.conforms(to: .image) == true
+                    || words.contains("image") || words.contains("vector") || words.contains("drawing")
+                videoEditing = videoEditing || type?.conforms(to: .movie) == true || words.contains("video")
+            }
+        }
+        if visualEditing { return "public.app-category.graphics-design" }
+        if videoEditing { return "public.app-category.video" }
+        return declared
+    }
+
+    static func pinOrder(for category: String?, in groups: [GroupPlacement],
+                         appCategories: [String: String], excluding appID: String) -> [GroupPlacement] {
+        let kind = group(for: category)
+        return groups.enumerated().map { index, placement in
+            guard let category else { return (index: index, placement: placement, score: 0) }
+            let title = placement.group.displayName.lowercased()
+            let words = title.split { !$0.isLetter && !$0.isNumber }
+            let namedForCategory = (kind != .other && title == kind.title) || kind.pinKeywords.contains { keyword in
+                keyword.utf8.allSatisfy { $0 < 128 } ? words.contains(Substring(keyword)) : title.contains(keyword)
+            }
+            let members = Set(placement.group.tiles.flatMap { $0.folder?.apps ?? [$0.id] })
+            var relevant = 0, classified = 0
+            for member in members where member != appID {
+                guard let memberCategory = appCategories[member] else { continue }
+                classified += 1
+                if memberCategory == category { relevant += 100 }
+                else if kind != .other && group(for: memberCategory) == kind { relevant += 60 }
+            }
+            let score = (namedForCategory ? 120 : 0) + relevant / max(1, classified)
+            return (index: index, placement: placement, score: score)
+        }.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            let a = lhs.placement.frame, b = rhs.placement.frame
+            if a.minY != b.minY { return a.minY < b.minY }
+            if a.minX != b.minX { return a.minX < b.minX }
+            return lhs.index < rhs.index
+        }.map(\.placement)
     }
 }

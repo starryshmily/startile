@@ -24,11 +24,23 @@ final class LauncherState {
     let library = AppLibrary()
     let tileCatalog = TileCatalog()
     private(set) var apps: [AppItem] = []
-    var options: BoardOptions { didSet { save(options, "startile.options"); resizeWindow?() } }
+    var options: BoardOptions {
+        didSet {
+            board.allowsDuplicateApps = options.allowsDuplicateApps
+            save(options, "startile.options")
+            if !options.hasSameLayoutGeometry(as: oldValue) { resizeWindow?() }
+        }
+    }
     var corner: HotCorner { didSet { defaults.set(corner.rawValue, forKey: "hotCorner"); configureTrigger?() } }
     var region: TriggerRegion { didSet { save(region, "triggerRegion"); configureTrigger?() } }
     var shortcutEnabled: Bool { didSet { defaults.set(shortcutEnabled, forKey: "startile.shortcut"); configureTrigger?() } }
     var shortcutInUse = false
+    var showMenuBarIcon = UserDefaults.standard.bool(forKey: "startile.showMenuBarIcon") {
+        didSet {
+            defaults.set(showMenuBarIcon, forKey: "startile.showMenuBarIcon")
+            configureMenuBar?()
+        }
+    }
     var searchShortcutInUse = false
     var shortcut: ShortcutBinding {
         didSet { save(shortcut, "startile.shortcutBinding"); configureTrigger?() }
@@ -110,6 +122,7 @@ final class LauncherState {
 
     @ObservationIgnored var resizeWindow: (() -> Void)?
     @ObservationIgnored var configureTrigger: (() -> Void)?
+    @ObservationIgnored var configureMenuBar: (() -> Void)?
     @ObservationIgnored var close: (() -> Void)?
     @ObservationIgnored private var lastScan = Date.distantPast
     @ObservationIgnored private var scanning = false
@@ -118,7 +131,7 @@ final class LauncherState {
     @ObservationIgnored private var installationMonitors: [DispatchSourceFileSystemObject] = []
     @ObservationIgnored private var icons: [String: NSImage] = [:]
     @ObservationIgnored private var folderPreviewIcons: [String: NSImage] = [:]
-    @ObservationIgnored private var previewCornerRatios: [String: CGFloat] = [:]
+    @ObservationIgnored private var smallTileIcons: [String: NSImage] = [:]
     @ObservationIgnored private var tileArtwork: [String: TileIconArtwork] = [:]
     @ObservationIgnored private var unavailableTileArtwork: Set<String> = []
     private var appIconRevision = false
@@ -139,6 +152,7 @@ final class LauncherState {
         shortcut = Self.load(ShortcutBinding.self, key: "startile.shortcutBinding") ?? .standard
         searchShortcut = Self.load(ShortcutBinding.self, key: "startile.searchShortcut")
         shortcutEnabled = d.object(forKey: "startile.shortcut") as? Bool ?? true
+        board.allowsDuplicateApps = options.allowsDuplicateApps
     }
 
     deinit {
@@ -358,7 +372,7 @@ final class LauncherState {
             if reason == .manual || apps != found {
                 icons.removeAll()
                 folderPreviewIcons.removeAll()
-                previewCornerRatios.removeAll()
+                smallTileIcons.removeAll()
                 tileArtwork.removeAll()
                 unavailableTileArtwork.removeAll()
                 appIconRevision.toggle()
@@ -383,18 +397,19 @@ final class LauncherState {
         return artwork
     }
 
-    func folderIconCornerRatio(for app: AppItem) -> CGFloat {
-        if let ratio = previewCornerRatios[app.id] { return ratio }
-        let ratio = AppIcon.previewCornerRatio(folderPreviewIcon(for: app)) ?? 0.18
-        previewCornerRatios[app.id] = ratio
-        return ratio
-    }
-
-    func folderPreviewIcon(for app: AppItem) -> NSImage {
+    func compactIcon(for app: AppItem) -> NSImage {
         _ = appIconRevision
         if let icon = folderPreviewIcons[app.id] { return icon }
         let preview = AppIcon.croppedForFolderPreview(icon(for: app))
         folderPreviewIcons[app.id] = preview
+        return preview
+    }
+
+    func smallTileIcon(for app: AppItem) -> NSImage {
+        _ = appIconRevision
+        if let icon = smallTileIcons[app.id] { return icon }
+        let preview = AppIcon.croppedForFolderPreview(icon(for: app), fillsTile: true)
+        smallTileIcons[app.id] = preview
         return preview
     }
 

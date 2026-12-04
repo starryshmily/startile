@@ -5,7 +5,7 @@ enum ReleaseInfo {
     static let repository = URL(string: "https://github.com/starryshmily/startile")!
     static let releases = repository.appendingPathComponent("releases")
     static let feedback = repository.appendingPathComponent("issues/new")
-    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.5"
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.8"
     private static let latestRelease = URL(string: "https://api.github.com/repos/starryshmily/startile/releases/latest")!
 
     struct Version: Comparable {

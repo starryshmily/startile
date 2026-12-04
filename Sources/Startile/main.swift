@@ -16,6 +16,8 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var helpWindow: NSWindow?
     private var hotkey: HotKey?
     private var searchHotkey: HotKey?
+    private var statusItem: NSStatusItem?
+    private var restarting = false
     private var outsideClick: Any?
     private var screenObserver: NSObjectProtocol?
     private var appUseObserver: NSObjectProtocol?
@@ -52,9 +54,10 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         state.beginHeightPreview = { [weak self] in self?.beginHeightPreview() }
         state.resizeWindow = { [weak self] in self?.fitWindow() }
         state.configureTrigger = { [weak self] in self?.registerTriggers() }
+        state.configureMenuBar = { [weak self] in self?.configureMenuBar() }
         state.close = { [weak self] in self?.hide() }
 
-        // Keep standard keyboard commands for the key window without creating a status item.
+        // Keep keyboard commands available independently of the menu bar icon.
         let commands = NSMenu()
         commands.addItem(withTitle: "关于 Startile", action: #selector(showAbout), keyEquivalent: "")
         commands.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",")
@@ -66,6 +69,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menuItem.submenu = commands
         appMenu.addItem(menuItem)
         NSApp.mainMenu = appMenu
+        configureMenuBar()
 
         state.library.startClock()
         state.watchInstallations()
@@ -228,6 +232,60 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wantsPanel ? hide() : show()
     }
     @objc private func quit() { NSApp.terminate(nil) }
+
+    private func configureMenuBar() {
+        if !state.showMenuBarIcon {
+            if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+            statusItem = nil
+            return
+        }
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let icon = NSImage(systemSymbolName: "square.grid.2x2.fill", accessibilityDescription: "Startile")
+        icon?.isTemplate = true
+        item.button?.image = icon
+        item.button?.toolTip = "Startile"
+
+        let menu = NSMenu(title: "Startile")
+        menu.addItem(withTitle: "打开 Startile", action: #selector(showFromMenuBar), keyEquivalent: "")
+        menu.addItem(withTitle: "搜索应用", action: #selector(searchFromMenuBar), keyEquivalent: "")
+        menu.addItem(withTitle: "打开设置…", action: #selector(showSettings), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "重启 Startile", action: #selector(restartFromMenuBar), keyEquivalent: "")
+        menu.addItem(withTitle: "退出 Startile", action: #selector(quit), keyEquivalent: "")
+        menu.items.filter { !$0.isSeparatorItem }.forEach { $0.target = self }
+        item.menu = menu
+        statusItem = item
+    }
+
+    @objc private func showFromMenuBar() { show() }
+
+    @objc private func searchFromMenuBar() { show(focusSearch: true) }
+
+    @objc private func restartFromMenuBar() {
+        guard !restarting, NSApp.modalWindow == nil else { return }
+        restarting = true
+        saveHeightPreview()
+        let relaunch = Process()
+        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // Wait for this instance to release its global shortcuts before launching the next.
+        relaunch.arguments = ["-c", """
+            for attempt in $(/usr/bin/seq 1 100); do
+                if ! kill -0 "$1" 2>/dev/null; then
+                    exec /usr/bin/open -n "$2"
+                fi
+                /bin/sleep 0.1
+            done
+            """, "startile-restart", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundleURL.path]
+        do {
+            try relaunch.run()
+            NSApp.terminate(nil)
+        } catch {
+            restarting = false
+            show()
+            state.error = "无法重新打开 Startile。\(error.localizedDescription)"
+        }
+    }
 
     @objc private func undoLayout() {
         guard NSApp.modalWindow == nil, let window = NSApp.keyWindow else { return }

@@ -102,6 +102,28 @@ final class TileDragPreview {
     }
 
     var insertionPreview: InsertionPreview?
+    var appMergeTarget: FolderTarget?
+    @ObservationIgnored var firstColumnMergeReach: (target: FolderTarget, frame: CGRect)?
+    @ObservationIgnored private var pendingAppMerge: FolderTarget?
+    @ObservationIgnored private var appMergeTask: Task<Void, Never>?
+
+    func cancelAppMergePause() {
+        appMergeTask?.cancel()
+        appMergeTask = nil
+        pendingAppMerge = nil
+    }
+
+    func waitForAppMerge(_ target: FolderTarget, activate: @escaping @MainActor () -> Void) {
+        guard pendingAppMerge != target else { return }
+        cancelAppMergePause()
+        pendingAppMerge = target
+        appMergeTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+            guard let self, self.active else { return }
+            self.pendingAppMerge = nil
+            activate()
+        }
+    }
     var groupPreview: GroupPreview?
     var batch: [TileSelection] = []
     @ObservationIgnored var batchContainsFolder = false
@@ -184,6 +206,9 @@ final class TileDragPreview {
         showsFolderBoard = false
         folderReorder = nil
         insertionPreview = nil
+        appMergeTarget = nil
+        firstColumnMergeReach = nil
+        cancelAppMergePause()
         groupPreview = nil
         batch = []
         batchContainsFolder = false

@@ -142,7 +142,9 @@ struct SettingsView: View {
                     if state.board.locked { lockNote }
                     Group {
                         switchSetting("显示 App 名称", $state.options.appTileNamesVisible, defaultValue: boardDefaults.appTileNamesVisible)
-                            .help("控制 App 磁贴和文件夹内应用卡片下方的名称。小 App 磁贴仅显示图标。")
+                            .help("控制面板上 App 磁贴的名称。小 App 磁贴仅显示图标。")
+                        switchSetting("显示文件夹内 App 名称", $state.options.folderAppNamesVisible, defaultValue: boardDefaults.folderAppNamesVisible)
+                            .help("控制打开文件夹后，App 图标下方是否显示名称。")
                         switchSetting("显示文件夹名称", $state.options.folderTileNamesVisible, defaultValue: boardDefaults.folderTileNamesVisible)
                             .help("在文件夹磁贴下方显示名称。")
                         switchSetting("自动取色", $state.options.appIconColorEnabled, defaultValue: boardDefaults.appIconColorEnabled)
@@ -152,9 +154,9 @@ struct SettingsView: View {
                             state.options.customTileCornerRadius = nil
                         }
                         slider("磁贴大小", $state.options.tileSize, 32...76, defaultValue: boardDefaults.tileSize,
-                               help: "改变一个基础磁贴格的尺寸。多格磁贴会随它一起变大或变小。")
+                               help: "改变基础磁贴格的尺寸，1×1 App 图标和多格磁贴会随之缩放。")
                         slider("图标占比", $state.options.iconRatio, 0...100, defaultValue: boardDefaults.iconRatio, unit: "%",
-                               help: "调节 App 和文件夹内图标的大小。100% 为最大尺寸。")
+                               help: "调节多格 App 磁贴内的图标。单格磁贴和文件夹里的单格图标按各自网格显示。")
                         slider("每行分组数", $state.options.columns, 1...8, defaultValue: boardDefaults.columns, unit: "列",
                                help: "设定自动摆放时每排最多放几个群组。")
                         slider("分组间距", $state.options.groupGap, 0...100, defaultValue: boardDefaults.groupGap, fine: true,
@@ -165,6 +167,9 @@ struct SettingsView: View {
                 }
             case .apps:
                 Section("显示与排序") {
+                    switchSetting("同一页允许同一 App 出现多次", $state.options.allowsDuplicateApps,
+                                  defaultValue: boardDefaults.allowsDuplicateApps)
+                        .help("开启后可将同一个 App 固定到同一页的不同分组。")
                     Group {
                         switchSetting("显示左侧应用列表", $state.options.sidebarVisible, defaultValue: boardDefaults.sidebarVisible)
                         if state.options.sidebarVisible {
@@ -240,6 +245,10 @@ struct SettingsView: View {
                     }
                 }
             case .activation:
+                Section("菜单栏") {
+                    switchSetting("在菜单栏显示图标", $state.showMenuBarIcon, defaultValue: false)
+                        .help("从菜单栏快速打开面板、搜索应用、打开设置、重启或退出 Startile。")
+                }
                 Section("热区与快捷键") {
                     setting("触发角", $state.corner, defaultValue: .bottomLeft) {
                         Picker("触发角", selection: $state.corner) {

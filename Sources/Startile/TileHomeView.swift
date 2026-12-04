@@ -33,23 +33,44 @@ struct TileHomeView: View {
     }
     @State private var hoveredTile: String?
     @State private var resizingFolder: FolderResizeDraft?
+    @State private var tileResize: TileResizeSession?
+
+    private struct TileResizeSession {
+        let tile: TileSelection
+        var frame: CGRect
+        var placements: [UUID: GroupPlacement]? = nil
+    }
 
     private struct FolderResizeDraft {
         let group: UUID
         let id: String
         let geometry: FolderResizeGeometry
         let scale: CGFloat
+        var origin: CGPoint = .zero
         var frame: CGRect
+        var footprint: TileResizeFootprint?
+        var placements: [UUID: GroupPlacement]?
 
         func frame(for translation: CGSize) -> CGRect {
-            geometry.frame(for: CGSize(width: translation.width / scale, height: translation.height / scale))
+            positioned(geometry.frame(for: CGSize(width: translation.width / scale, height: translation.height / scale)))
+        }
+
+        func positioned(_ rect: CGRect) -> CGRect {
+            rect.offsetBy(dx: origin.x, dy: origin.y)
+        }
+
+        func attracted(_ rect: CGRect) -> CGRect {
+            positioned(geometry.attractedFrame(rect.offsetBy(dx: -origin.x, dy: -origin.y)))
+        }
+
+        func snapped(_ rect: CGRect) -> CGRect {
+            positioned(geometry.snappedFrame(rect.offsetBy(dx: -origin.x, dy: -origin.y)))
         }
     }
     private let space = "Startile window"
     static let padding: CGFloat = 18
     static let sidebarDividerWidth: CGFloat = 8
     private static let dragRoom: CGFloat = 160
-
     var body: some View {
         VStack(spacing: 0) {
             toolbar
@@ -69,6 +90,7 @@ struct TileHomeView: View {
         }
         .background { panelBackground }
         .overlay { folderOverlay }
+        .overlay(alignment: .topLeading) { tileResizeConfirmation }
         .overlayPreferenceValue(FolderOutlineAnchors.self) { anchors in
             GeometryReader { area in
                 ForEach(anchors.keys.sorted(), id: \.self) { key in
@@ -97,17 +119,19 @@ struct TileHomeView: View {
                 return drag.titleFrames.first { $0.value.contains(point) }?.key
             }
         }
-        .onChange(of: state.board.pageID) { _, _ in editingName = nil; openedFolder = nil; folderNameDraft = nil; resizingFolder = nil; selectedTiles = []; drag.finish() }
+        .onChange(of: state.board.pageID) { _, _ in editingName = nil; openedFolder = nil; folderNameDraft = nil; resizingFolder = nil; tileResize = nil; selectedTiles = []; drag.finish() }
         .onChange(of: state.layoutUndoRevision) { _, _ in
             editingName = nil
             focusedGroup = nil
             selectedTiles = []
+            tileResize = nil
+            resizingFolder = nil
             openedFolder = nil
             folderNameDraft = nil
             drag.finish()
         }
         .onChange(of: state.board.locked) { _, locked in
-            if locked { resizingFolder = nil; folderNameDraft = nil; selectedTiles = []; drag.finish() }
+            if locked { resizingFolder = nil; tileResize = nil; folderNameDraft = nil; selectedTiles = []; drag.finish() }
         }
         .onChange(of: drag.showsFolderBoard) { _, showsBoard in
             guard openedFolder != nil, !folderClosing else { return }
@@ -152,11 +176,13 @@ struct TileHomeView: View {
                 selectedTiles = []
                 folderNameDraft = nil
                 resizingFolder = nil
+                tileResize = nil
                 drag.finish()
             }
         }
         .onExitCommand {
-            if drag.active { drag.finish() }
+            if tileResize != nil { withAnimation(insertionMotion) { tileResize = nil; resizingFolder = nil } }
+            else if drag.active { drag.finish() }
             else if !selectedTiles.isEmpty { selectedTiles = [] }
             else if editingName != nil { editingName = nil; focusedGroup = nil }
             else if resizingFolder != nil { withAnimation(insertionMotion) { resizingFolder = nil } }
@@ -287,20 +313,32 @@ struct TileHomeView: View {
 
     private var pageControls: some View {
         let compact = state.board.pageCount > 14
-        return HStack(spacing: compact ? 1 : 2) {
+        let spacing: CGFloat = compact ? 1 : 2
+        let dotWidth: CGFloat = compact ? 13 : 18
+        return HStack(spacing: spacing) {
             Button { state.selectPage(state.board.pageIndex - 1) } label: {
                 Image(systemName: "chevron.left").frame(width: 24, height: 26).contentShape(Rectangle())
             }
                 .disabled(state.board.pageIndex == 0).accessibilityLabel("上一页")
-            ForEach(0..<state.board.pageCount, id: \.self) { index in
-                Button { state.selectPage(index) } label: {
-                    Circle().fill(index == state.board.pageIndex ? Color.primary : Color.secondary.opacity(0.44))
-                        .frame(width: index == state.board.pageIndex ? 9 : 6,
-                               height: index == state.board.pageIndex ? 9 : 6)
-                        .frame(width: compact ? 13 : 18, height: 26)
-                        .contentShape(Rectangle())
-                }.accessibilityLabel("第 \(index + 1) 页")
-                    .accessibilityAddTraits(index == state.board.pageIndex ? .isSelected : [])
+            HStack(spacing: spacing) {
+                ForEach(0..<state.board.pageCount, id: \.self) { index in
+                    Button { state.selectPage(index) } label: {
+                        Circle().fill(Color.secondary.opacity(0.44))
+                            .frame(width: 6, height: 6)
+                            .frame(width: dotWidth, height: 26)
+                            .contentShape(Rectangle())
+                    }.accessibilityLabel("第 \(index + 1) 页")
+                        .accessibilityAddTraits(index == state.board.pageIndex ? .isSelected : [])
+                }
+            }
+            .overlay(alignment: .leading) {
+                let motion = reduceMotion ? nil : state.pageSlide
+                PageDotLiquid(from: CGFloat(motion?.from ?? state.board.pageIndex) * (dotWidth + spacing) + dotWidth / 2,
+                              to: CGFloat(motion?.to ?? state.board.pageIndex) * (dotWidth + spacing) + dotWidth / 2,
+                              progress: motion?.fraction ?? 0)
+                    .fill(.primary)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
             Button { state.selectPage(state.board.pageIndex + 1) } label: {
                 Image(systemName: "chevron.right").frame(width: 24, height: 26).contentShape(Rectangle())
@@ -503,24 +541,37 @@ struct TileHomeView: View {
 
     @ViewBuilder
     private func sidebarMenu(_ app: AppItem) -> some View {
-        Menu("固定到…") {
-            ForEach(state.groups) { group in
-                Button(group.group.displayName) {
-                    guard state.requireUnlocked() else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                        _ = state.board.placeTile(app.id, in: group.id)
-                    }
-                    state.resizeWindow?()
-                }.disabled(group.group.tiles.contains { $0.id == app.id })
-                ForEach(group.group.tiles.filter { $0.folder != nil }) { tile in
-                    if let folder = tile.folder {
-                        Button("\(group.group.displayName) / \(folder.name)") {
-                            if state.requireUnlocked() { state.board.putInFolder(app.id, folderID: tile.id, in: group.id) }
-                        }.disabled(folder.apps.contains(app.id))
+        let currentPage = state.board.pageIndex
+        let currentPageID = state.board.pageID
+        let alreadyPinned = state.board.hasPinnedApp(app.id, on: currentPage)
+        let pages = state.board.pageReferences.filter {
+            state.options.allowsDuplicateApps || !state.board.hasPinnedApp(app.id, on: $0.index)
+        }
+        if !pages.isEmpty {
+            Menu("固定到…") {
+                let categories = Dictionary(uniqueKeysWithValues: state.apps.compactMap { item in
+                    item.category.map { (item.id, $0) }
+                })
+                if state.board.pageCount == 1 {
+                    pinDestinations(app, pageID: currentPageID, categories: categories)
+                } else {
+                    ForEach(pages) { page in
+                        Menu("第 \(page.index + 1) 页") {
+                            pinDestinations(app, pageID: page.id, categories: categories)
+                        }
+                        .disabled(state.board.index(forPageID: page.id).map { state.board.isPageLocked($0) } ?? true)
                     }
                 }
             }
-        }.disabled(state.groups.isEmpty)
+        }
+        if alreadyPinned {
+            Button("取消从屏幕固定", role: .destructive) {
+                guard let page = state.board.index(forPageID: currentPageID),
+                      page != state.board.pageIndex || state.requireUnlocked() else { return }
+                withAnimation(insertionMotion) { state.board.unpinApp(app.id, on: page) }
+                state.resizeWindow?()
+            }
+        }
         Menu("隐藏") {
             if state.library.hidden[app.id] == nil {
                 Button("普通隐藏") { state.library.hide(app.id, as: .normal) }
@@ -539,6 +590,28 @@ struct TileHomeView: View {
         normalHiddenMenu
     }
 
+    @ViewBuilder
+    private func pinDestinations(_ app: AppItem, pageID: UUID, categories: [String: String]) -> some View {
+        if let groups = state.board.placements(forPageID: pageID, options: state.options) {
+            let destinations = AppCategoryName.pinOrder(for: app.category, in: groups,
+                                                        appCategories: categories, excluding: app.id)
+            ForEach(destinations) { group in
+                Button(group.group.displayName) { pin(app, on: pageID, in: group.id) }
+                    .disabled(group.group.tiles.count >= 250 || group.group.tiles.contains { $0.id == app.id })
+            }
+            if !destinations.isEmpty { Divider() }
+            Button("固定到新分组") { pin(app, on: pageID) }.disabled(destinations.count >= 100)
+        }
+    }
+
+    private func pin(_ app: AppItem, on pageID: UUID, in group: UUID? = nil) {
+        guard let page = state.board.index(forPageID: pageID) else { return }
+        if page == state.board.pageIndex, !state.requireUnlocked() { return }
+        withAnimation(insertionMotion) {
+            if state.board.pinApp(app.id, on: page, in: group) { state.resizeWindow?() }
+        }
+    }
+
     private var normalHiddenMenu: some View {
         Button(state.library.normalRevealed ? "收起隐藏列表" : "显示隐藏列表") {
             if state.library.normalRevealed { state.library.dismissNormal() }
@@ -551,13 +624,14 @@ struct TileHomeView: View {
             let current = state.board.pageIndex
             let slide = state.pageSlide
             let indices = slide.map { [$0.from, $0.to] } ?? [current]
+            let references = state.board.pageReferences
+            let pages = indices.compactMap { references.indices.contains($0) ? references[$0] : nil }
             ZStack(alignment: .topLeading) {
-                ForEach(indices, id: \.self) { index in
-                    boardPage(index: index, current: index == current, size: viewport.size)
-                        .id(state.board.id(forPage: index))
+                ForEach(pages) { page in
+                    boardPage(pageID: page.id, current: page.index == current, size: viewport.size)
                         .frame(width: viewport.size.width, height: viewport.size.height)
-                        .offset(x: slide?.offset(for: index, width: viewport.size.width) ?? 0)
-                        .accessibilityHidden(index != current)
+                        .offset(x: slide?.offset(for: page.index, width: viewport.size.width) ?? 0)
+                        .accessibilityHidden(page.index != current)
                 }
             }
             .clipped()
@@ -569,14 +643,18 @@ struct TileHomeView: View {
         }
     }
 
-    private func boardPage(index: Int, current: Bool, size: CGSize) -> some View {
-        let pageID = state.board.id(forPage: index)
-        let placements = state.board.placements(forPage: index, options: state.options)
+    private func boardPage(pageID: UUID, current: Bool, size: CGSize) -> some View {
+        let placements = state.board.placements(forPageID: pageID, options: state.options) ?? []
         let maxX = placements.map(\.frame.maxX).max() ?? 0
         let preview = current ? drag.insertionPreview : nil
         let groupPreview = current ? drag.groupPreview : nil
-        let prospective = preview?.placements ?? groupPreview?.placements
-        let maxY = placements.map { (prospective?[$0.id] ?? $0).frame.maxY }.max() ?? 0
+        let resizePlacements = current ? resizingFolder?.placements ?? tileResize?.placements : nil
+        let prospective = resizePlacements ?? preview?.placements ?? groupPreview?.placements
+        var maxY = placements.map { (prospective?[$0.id] ?? $0).frame.maxY }.max() ?? 0
+        if current, let resize = tileResize, let group = placements.first(where: { $0.id == resize.tile.groupID }),
+           let tile = group.tiles.first(where: { $0.id == resize.tile.id }) {
+            maxY = max(maxY, group.frame(for: tile).minY + resize.frame.maxY)
+        }
         let extra = (current && state.editing) ? Self.dragRoom : 0
         let width = max(1, size.width - Self.padding * 2)
         let fit = BoardWidthFit(viewportWidth: width, contentWidth: maxX)
@@ -599,6 +677,9 @@ struct TileHomeView: View {
                                 groupView(group, display: display, preview: preview, apps: apps)
                                     .opacity(groupPreview?.source == group.id ? 0.13 : 1)
                                     .offset(x: display.frame.minX, y: display.frame.minY)
+                                    .transaction(value: display.frame.origin) {
+                                        if resizingFolder != nil { $0.animation = insertionMotion }
+                                    }
                             }
                         }
                         .frame(width: fit.canvasWidth, height: height, alignment: .topLeading)
@@ -625,7 +706,7 @@ struct TileHomeView: View {
                            preview: TileDragPreview.InsertionPreview?, apps: [String: AppItem]) -> some View {
         let displayTiles = Dictionary(uniqueKeysWithValues: display.tiles.map { ($0.id, $0) })
         let liftedBatch = Set(drag.batch)
-        let slot = preview?.groupID == item.id ? preview.flatMap { displayTiles[$0.tileID] } : nil
+        let slot = drag.appMergeTarget == nil && preview?.groupID == item.id ? preview.flatMap { displayTiles[$0.tileID] } : nil
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 if editingName == item.id {
@@ -672,15 +753,20 @@ struct TileHomeView: View {
                         .padding(9).allowsHitTesting(false)
                 }
                 ForEach(item.tiles.filter { state.library.hidden[$0.id] == nil }) { tile in
-                    let position = displayTiles[tile.id] ?? tile
+                    let activelyResizing = (resizingFolder?.group == item.id && resizingFolder?.id == tile.id)
+                        || tileResize?.tile == TileSelection(groupID: item.id, id: tile.id)
+                    let position = activelyResizing ? tile : displayTiles[tile.id] ?? tile
                     let lifted = liftedBatch.contains(TileSelection(groupID: item.id, id: tile.id))
                         || (preview?.tileID == tile.id && (preview?.sourceGroup == item.id || preview?.groupID == item.id))
                     // Keep the original gesture view mounted even if the prospective layout moves its tile.
                     tileView(tile, apps: apps, in: item)
                         .opacity(lifted ? 0 : 1)
-                        .zIndex(resizingFolder?.group == item.id && resizingFolder?.id == tile.id ? 1 : 0)
+                        .zIndex(activelyResizing ? 1 : 0)
                         .transition(.scale(scale: 0.93).combined(with: .opacity))
                         .offset(x: CGFloat(position.cell.x) * item.pitch, y: CGFloat(position.cell.y) * item.pitch)
+                        .transaction(value: position.cell) {
+                            if resizingFolder != nil && !activelyResizing { $0.animation = insertionMotion }
+                        }
                 }
                 let batchSlots = preview?.groupID == item.id ? display.tiles.filter { tile in
                     drag.batch.contains(where: { $0.id == tile.id })
@@ -785,17 +871,6 @@ struct TileHomeView: View {
         RoundedRectangle(cornerRadius: state.options.tileCornerRadius(shortSide: min(width, height)), style: .circular)
     }
 
-    private func tileGradient(_ color: AppIconColor) -> LinearGradient {
-        let base = Color(red: color.red, green: color.green, blue: color.blue)
-        let top = Color(red: color.red * 0.88 + 0.12, green: color.green * 0.88 + 0.12, blue: color.blue * 0.88 + 0.12)
-        let bottom = color.prefersDarkText
-            ? base
-            : Color(red: color.red * 0.78, green: color.green * 0.78, blue: color.blue * 0.78)
-        return LinearGradient(stops: [.init(color: top, location: 0), .init(color: base, location: 0.56),
-                                      .init(color: bottom, location: 1)],
-                              startPoint: .topLeading, endPoint: .bottomTrailing)
-    }
-
     private func tileView(_ tile: BoardPlacement<BoardTile>, apps: [String: AppItem], in item: GroupPlacement) -> some View {
         let selection = TileSelection(groupID: item.id, id: tile.id)
         let selected = selectedTiles.contains(selection)
@@ -805,107 +880,173 @@ struct TileHomeView: View {
         let details = state.tileCatalog.entries[tile.id]
         let folder = tile.item.folder
         let draft = resizingFolder.flatMap { $0.id == tile.id && $0.group == item.id ? $0 : nil }
+        let isSizing = tileResize?.tile == selection
         let tileFrame = item.frame(for: tile)
-        let displayed = draft?.frame ?? CGRect(origin: .zero, size: tileFrame.size)
-        let span = draft.map { $0.geometry.span(for: displayed.size) } ?? TileSpan(columns: tile.width, rows: tile.height)
-        let compact = folder == nil ? tile.item.size == .small : span.columns == 1 || span.rows == 1
+        let displayed = draft?.frame ?? (isSizing ? tileResize?.frame : nil) ?? CGRect(origin: .zero, size: tileFrame.size)
+        let gap = CGFloat(item.tileGap)
+        let span = TileSpan(columns: max(1, Int(((displayed.width + gap) / item.pitch).rounded())),
+                            rows: max(1, Int(((displayed.height + gap) / item.pitch).rounded())))
+        let compact = displayed.width < item.pitch || displayed.height < item.pitch
+        let iconOnly = span.columns == 1 && span.rows == 1
         let showName = folder != nil ? state.options.folderTileNamesVisible
-            : !compact && (local != nil || website != nil || state.options.appTileNamesVisible)
+            : !iconOnly && (local != nil || website != nil || state.options.appTileNamesVisible)
         let hoverID = item.id.uuidString + tile.id
         let name = folder?.name ?? details?.name ?? app?.name ?? local?.lastPathComponent
             ?? website?.host ?? tile.id.split(separator: ".").last.map(String.init) ?? tile.id
         let tileWidth = displayed.width
         let tileHeight = displayed.height
         let size = CGSize(width: tileWidth, height: tileHeight)
-        let cornerRadius = folder.map { folderCornerRadius($0, apps: apps, span: span, size: size) }
-            ?? state.options.tileCornerRadius(shortSide: min(tileWidth, tileHeight))
+        let trailingCaption = folder == nil && showName && displayed.height < item.pitch && displayed.width >= item.pitch * 2
+        let captionWidth = trailingCaption ? min(tileWidth * 0.53, 110) : 0
+        let captionHeight: CGFloat = showName && !trailingCaption ? (compact ? 15 : min(30, tileHeight * 0.36)) : 0
+        let aspect = state.options.tileIconProportion(for: span)
+        let contentLayout = trailingCaption ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: showName ? 2 : 0))
+        let cornerRadius = state.options.tileCornerRadius(shortSide: min(tileWidth, tileHeight))
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
-        let artwork = state.options.appIconColorEnabled && folder == nil ? app.flatMap { state.artwork(for: $0) } : nil
+        let nativeIcon = app != nil && iconOnly
+        let artwork = state.options.appIconColorEnabled && folder == nil && !nativeIcon ? app.flatMap { state.artwork(for: $0) } : nil
+        let edgeToEdge = artwork?.edgeToEdge
         let iconColor = artwork?.color
-        let foreground = iconColor.map { $0.prefersDarkText ? Color.black : Color.white } ?? .primary
+        let panelTone = colorScheme == .dark ? 0.15 : 0.95
+        let panelColor = AppIconColor(red: panelTone, green: panelTone, blue: panelTone)
+        let needsOutline = iconColor.map { $0.distance(to: panelColor) < 0.19 } ?? false
+        let prefersDarkText = edgeToEdge.map {
+            if let solid = $0.solidExtension { return solid.prefersDarkText }
+            if trailingCaption { return $0.edgeColors[3].prefersDarkText }
+            return tileHeight >= tileWidth * 2.8 ? $0.edgeColors[1].prefersDarkText : $0.prefersDarkCaption
+        } ?? iconColor?.prefersDarkText
+        let foreground = prefersDarkText.map { $0 ? Color.black : Color.white } ?? .primary
         let hovered = hoveredTile == hoverID
         let sourceMorph = openedFolder?.tile == tile.id && openedFolder?.group == item.id
         let destinationMorph = (drag.destinationFolder ?? closingDestination) == .init(groupID: item.id, tileID: tile.id)
         let inFolderMorph = sourceMorph || destinationMorph
         let destination = TileDragPreview.FolderTarget(groupID: item.id, tileID: tile.id)
-        let folderScale = folder == nil ? 1.0 : drag.receivingFolder == destination ? 0.95
+        let folderScale = drag.receivingFolder == destination ? 0.95
             : drag.armedFolder == destination ? 1.055 : 1.0
-        return Button {
-            guard !drag.active, resizingFolder == nil else { return }
+        let activate = {
+            guard !drag.active, resizingFolder == nil, tileResize == nil else { return }
             guard !handleSelectionClick(selection) else { return }
             if folder != nil { showFolder(in: item.id, tile: tile.id) }
             else if let app, !state.editing { state.launch(app) }
             else if let local, !state.editing { state.launchLocal(local) }
             else if let website, !state.editing { state.launchWebsite(website) }
-        } label: {
-            VStack(spacing: showName ? 2 : 0) {
-                if let folder {
-                    folderIcon(folder, apps: apps, columns: span.columns, rows: span.rows)
-                } else {
-                    GeometryReader { geometry in
-                        let side = min(geometry.size.width, geometry.size.height)
-                        let scale = state.options.iconScale * (tile.item.size == .large || compact ? 0.98 : 0.93)
-                        if let app, let artwork {
-                            let processed = artwork.foreground != nil
-                            let scaleLimit = artwork.hasEdgeDetails ? 1.10 : 1.30
-                            let size = side * (processed ? min(scaleLimit, scale * 1.30) : min(0.94, scale))
-                            Image(nsImage: artwork.foreground ?? state.icon(for: app))
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: size, height: size)
-                                .frame(width: geometry.size.width, height: geometry.size.height)
-                        } else {
-                            itemIcon(tile.id, apps: apps, size: side * scale, limit: side)
-                                .frame(width: geometry.size.width, height: geometry.size.height)
-                                .clipped()
-                        }
+        }
+        let content = contentLayout {
+            if let folder {
+                folderIcon(folder, apps: apps, columns: span.columns, rows: span.rows) { id in
+                    guard let id else { activate(); return }
+                    guard !drag.active, resizingFolder == nil, tileResize == nil,
+                          !handleSelectionClick(selection) else { return }
+                    if state.editing { showFolder(in: item.id, tile: tile.id) }
+                    else if let app = apps[id] { state.launch(app) }
+                    else if let url = FolderGroup.url(for: id) { state.launchLocal(url) }
+                    else if let url = WebTile.url(for: id) { state.launchWebsite(url) }
+                }
+            } else if edgeToEdge != nil {
+                Spacer(minLength: 0)
+            } else {
+                GeometryReader { geometry in
+                    let side = min(geometry.size.width, geometry.size.height)
+                    if let app, nativeIcon {
+                        Image(nsImage: state.smallTileIcon(for: app))
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: side * aspect, height: side * aspect)
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                    } else if let app, let artwork {
+                        let processed = artwork.foreground != nil
+                        let size = side * (processed ? sqrt(aspect) : aspect)
+                        Image(nsImage: artwork.foreground ?? state.icon(for: app))
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: size, height: size)
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                    } else {
+                        itemIcon(tile.id, apps: apps, size: side * aspect, limit: side)
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
                     }
                 }
-                if showName {
-                    Text(name)
-                        .font(.system(size: compact ? 9 : 11, weight: .medium))
-                        .lineLimit(compact ? 1 : 2)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, compact ? 3 : 6)
-                        .layoutPriority(1)
+            }
+            if showName {
+                Text(name)
+                    .font(.system(size: compact ? 9 : 11, weight: .medium))
+                    .lineLimit(compact ? 1 : 2)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, compact ? 3 : 6)
+                    .frame(width: trailingCaption ? captionWidth : nil)
+                    .layoutPriority(1)
+                    .allowsHitTesting(folder == nil)
+            }
+        }
+        .padding(.bottom, showName ? (compact ? 2 : 4) : 0)
+        .frame(width: tileWidth, height: tileHeight)
+        .foregroundStyle(foreground)
+        .background {
+            if let edgeToEdge {
+                let fit = TileArtworkFit(size: size, proportion: aspect, captionHeight: captionHeight,
+                                         trailingCaptionWidth: captionWidth)
+                TileEdgeArtwork(artwork: edgeToEdge, subject: fit.frame)
+            } else if let iconColor {
+                shape.fill(Color(red: iconColor.red, green: iconColor.green, blue: iconColor.blue))
+            } else if !nativeIcon {
+                shape.fill(.primary.opacity(folder == nil && hovered ? 0.135 : 0.075))
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if let artwork {
+                ForEach(artwork.edgeBadges) { badge in
+                    let frame = badge.frame(in: size, radius: cornerRadius)
+                    Image(nsImage: badge.image)
+                        .resizable()
+                        .frame(width: frame.width, height: frame.height)
+                        .offset(x: frame.minX, y: frame.minY)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
-            .padding(.bottom, showName ? (compact ? 2 : 4) : 0)
-            .frame(width: tileWidth, height: tileHeight)
-            .foregroundStyle(foreground)
-            .background {
-                if let iconColor {
-                    shape.fill(tileGradient(iconColor))
-                } else {
-                    shape.fill(.primary.opacity(folder == nil && hovered ? 0.135 : 0.075))
-                }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: nativeIcon ? 0 : cornerRadius, style: .circular))
+        .overlay {
+            if selected { shape.strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false) }
+            if isSizing { shape.strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [4, 3])).allowsHitTesting(false) }
+            if needsOutline {
+                shape.strokeBorder(foreground.opacity(0.22), lineWidth: 1).allowsHitTesting(false)
+            } else if folder == nil && iconColor == nil && !nativeIcon {
+                shape.strokeBorder(foreground.opacity(0.10)).allowsHitTesting(false)
             }
-            .clipShape(shape)
-            .overlay {
-                if selected { shape.strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false) }
-                if folder == nil && (iconColor == nil || hovered) {
-                    shape.strokeBorder(foreground.opacity(iconColor == nil ? 0.10 : 0.18)).allowsHitTesting(false)
+        }
+        .anchorPreference(key: FolderOutlineAnchors.self, value: .bounds) { anchor in
+            guard folder != nil else { return [:] }
+            return [hoverID: FolderOutlineAnchor(group: item.id, tile: tile.id, radius: cornerRadius, bounds: anchor)]
+        }
+        return Group {
+            if folder != nil {
+                ZStack {
+                    Button(action: activate) {
+                        Color.clear.frame(width: tileWidth, height: tileHeight).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("打开文件夹 \(name)")
+                    content
                 }
-            }
-            .contentShape(Rectangle())
-            .anchorPreference(key: FolderOutlineAnchors.self, value: .bounds) { anchor in
-                guard folder != nil else { return [:] }
-                return [hoverID: FolderOutlineAnchor(group: item.id, tile: tile.id, radius: cornerRadius, bounds: anchor)]
+            } else {
+                Button(action: activate) { content.contentShape(Rectangle()) }
             }
         }
         .buttonStyle(.plain)
         .onHover { if !drag.active { hoveredTile = $0 ? hoverID : nil } }
         .highPriorityGesture(tileDrag(id: tile.id, from: item.id, size: tile.item.size,
                                       icon: itemImage(tile.id, apps: apps),
-                                      canMerge: folder == nil, sourceRect: item.frame(for: tile), span: tile.item.folderSpan,
+                                      canMerge: folder == nil, sourceRect: item.frame(for: tile), span: tile.item.customSpan,
                                       snapshot: folder.map { folder in
                                           { folderDragArtwork(folder, apps: apps, span: span, size: size,
                                                               radius: cornerRadius) }
                                       }))
         .overlay {
-            if folder != nil {
-                folderResizeHandles(tile, group: item, draft: draft)
+            if isSizing || folder != nil && tileResize == nil {
+                folderResizeHandles(tile, group: item, sizeBadge: isSizing || draft != nil ? span : nil)
             }
         }
         .opacity(inFolderMorph ? 0 : 1)
@@ -921,25 +1062,19 @@ struct TileHomeView: View {
                 Button("磁贴设置…") { state.requireUnlocked() }
                 Button("解锁此页面") { state.board.toggleLock() }
             } else {
-                if folder == nil {
-                Picker("磁贴尺寸", selection: Binding(get: { tile.item.size }, set: { size in
-                    state.board.updateGroup(item.id) { group in
-                        if let index = group.tiles.firstIndex(where: { $0.id == tile.id }) { group.tiles[index].size = size }
-                    }
-                    state.resizeWindow?()
-                })) {
-                    ForEach(TileSize.allCases, id: \.self) { Text($0.title).tag($0) }
+                Button("调整磁贴尺寸…", systemImage: "arrow.up.left.and.arrow.down.right") {
+                    resizingFolder = nil
+                    tileResize = TileResizeSession(tile: selection, frame: CGRect(origin: .zero, size: tileFrame.size))
                 }
-                }
-                if state.board.pageCount > 1 {
+                let movePages = state.board.pageReferences.filter { state.board.canMoveTile(tile.item, to: $0.index) }
+                if !movePages.isEmpty {
                     Menu("移动到…") {
-                        ForEach(0..<state.board.pageCount, id: \.self) { page in
-                            if page != state.board.pageIndex {
-                                Button("第 \(page + 1) 页") {
-                                    if state.board.moveTile(tile.id, from: item.id, toPage: page) {
-                                        state.resizeWindow?()
-                                    }
-                                }.disabled(state.board.isPageLocked(page))
+                        ForEach(movePages) { page in
+                            Button("第 \(page.index + 1) 页") {
+                                if let index = state.board.index(forPageID: page.id),
+                                   state.board.moveTile(tile.id, from: item.id, toPage: index) {
+                                    state.resizeWindow?()
+                                }
                             }
                         }
                     }
@@ -1028,7 +1163,7 @@ struct TileHomeView: View {
     }
 
     private func folderResizeHandles(_ tile: BoardPlacement<BoardTile>, group: GroupPlacement,
-                                     draft: FolderResizeDraft?) -> some View {
+                                     sizeBadge: TileSpan?) -> some View {
         GeometryReader { area in
             let grip: CGFloat = 12
             ForEach(FrameResizePosition.allCases, id: \.self) { edge in
@@ -1047,12 +1182,45 @@ struct TileHomeView: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if let draft {
-                let span = draft.geometry.span(for: draft.frame.size)
-                Text("\(span.columns) × \(span.rows)").font(.caption2.monospacedDigit())
+            if let sizeBadge {
+                Text("\(sizeBadge.columns) × \(sizeBadge.rows)").font(.caption2.monospacedDigit())
                     .padding(4).fixedSize().background(.regularMaterial, in: Capsule())
                     .offset(y: -19).allowsHitTesting(false)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var tileResizeConfirmation: some View {
+        if let resize = tileResize, resizingFolder == nil, !drag.boardFrame.isEmpty,
+           let group = state.groups.first(where: { $0.id == resize.tile.groupID }),
+           let tile = group.tiles.first(where: { $0.id == resize.tile.id }) {
+            let x = drag.boardFrame.maxX - 45
+            let y = drag.boardFrame.maxY - 44
+            Button {
+                let gap = CGFloat(group.tileGap)
+                let span = TileSpan(columns: Int(((resize.frame.width + gap) / group.pitch).rounded()),
+                                    rows: Int(((resize.frame.height + gap) / group.pitch).rounded()))
+                let anchor = TileCell(x: tile.cell.x + Int((resize.frame.minX / group.pitch).rounded()),
+                                      y: tile.cell.y + Int((resize.frame.minY / group.pitch).rounded()))
+                withAnimation(insertionMotion) {
+                    if span.columns != tile.width || span.rows != tile.height || anchor != tile.cell {
+                        state.board.resizeTile(tile.id, in: group.id, span: span, anchor: anchor)
+                    }
+                    tileResize = nil
+                }
+                state.resizeWindow?()
+            } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 22, weight: .bold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .help("保存尺寸（Esc 取消）")
+            .accessibilityLabel("保存磁贴尺寸")
+            .position(x: x, y: y)
         }
     }
 
@@ -1074,21 +1242,50 @@ struct TileHomeView: View {
         DragGesture(minimumDistance: 2, coordinateSpace: .named(space))
             .onChanged { value in
                 guard checkDragUnlocked() else { return }
-                let geometry = FolderResizeGeometry(original: group.frame(for: tile).size, pitch: group.pitch,
-                                                     gap: CGFloat(group.tileGap), limit: group.group.width,
-                                                     horizontal: horizontal, vertical: vertical)
+                let target = TileSelection(groupID: group.id, id: tile.id)
+                guard tile.item.folder != nil || tileResize?.tile == target else { return }
+                let previous = tileResize?.tile == target ? tileResize?.frame : nil
+                let base = previous ?? CGRect(origin: .zero, size: group.frame(for: tile).size)
+                let rowLimit = tile.item.folder == nil ? BoardTile.maximumTileSpan : group.group.width
+                let geometry = FolderResizeGeometry(original: base.size, pitch: group.pitch,
+                                                     gap: CGFloat(group.tileGap), limit: min(group.group.width, rowLimit),
+                                                     horizontal: horizontal, vertical: vertical, rowLimit: rowLimit)
                 var draft = resizingFolder ?? FolderResizeDraft(group: group.id, id: tile.id, geometry: geometry,
-                                                                 scale: max(0.001, drag.canvasScale), frame: .zero)
+                                                                 scale: max(0.001, drag.canvasScale), origin: base.origin,
+                                                                 frame: base)
                 guard draft.id == tile.id, draft.group == group.id else { return }
                 let frame = draft.frame(for: value.translation)
-                draft.frame = reduceMotion ? frame : geometry.attractedFrame(frame)
+                draft.frame = boundedResizeFrame(reduceMotion ? frame : draft.attracted(frame), tile: tile, group: group)
+                let footprint = TileResizeFootprint(frame: draft.frame.offsetBy(dx: CGFloat(tile.cell.x) * group.pitch,
+                                                                                dy: CGFloat(tile.cell.y) * group.pitch),
+                                                    pitch: group.pitch, gap: CGFloat(group.tileGap))
+                if footprint != draft.footprint {
+                    let baseline = tileResize?.placements?[group.id] ?? group
+                    draft.footprint = footprint
+                    let layout = state.board.previewResizeOverlap(tile.id, in: baseline, footprint: footprint, options: state.options)
+                    draft.placements = Dictionary(uniqueKeysWithValues: layout.map { ($0.id, $0) })
+                }
                 resizingFolder = draft
             }
             .onEnded { value in
                 guard let draft = resizingFolder, draft.id == tile.id, draft.group == group.id else { return }
-                let span = draft.geometry.span(for: draft.frame(for: value.translation).size)
-                let anchor = TileCell(x: tile.cell.x + (horizontal < 0 ? tile.width - span.columns : 0),
-                                      y: tile.cell.y + (vertical < 0 ? tile.height - span.rows : 0))
+                let frame = boundedResizeFrame(draft.snapped(draft.frame(for: value.translation)), tile: tile, group: group)
+                let span = draft.geometry.span(for: frame.size)
+                let anchor = TileCell(x: tile.cell.x + Int((frame.minX / group.pitch).rounded()),
+                                      y: tile.cell.y + Int((frame.minY / group.pitch).rounded()))
+                if tileResize?.tile == TileSelection(groupID: group.id, id: tile.id) {
+                    let preview = state.board.previewResize(tile.id, in: group.id, span: span, anchor: anchor, options: state.options)
+                    let settled = preview?.first(where: { $0.id == group.id })?.tiles.first { $0.id == tile.id }?.cell ?? anchor
+                    let settledFrame = CGRect(x: CGFloat(settled.x - tile.cell.x) * group.pitch,
+                                              y: CGFloat(settled.y - tile.cell.y) * group.pitch,
+                                              width: frame.width, height: frame.height)
+                    withAnimation(insertionMotion) {
+                        tileResize?.frame = settledFrame
+                        tileResize?.placements = preview.map { Dictionary(uniqueKeysWithValues: $0.map { ($0.id, $0) }) }
+                        resizingFolder = nil
+                    }
+                    return
+                }
                 withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.64)) {
                     if !state.board.locked, (span.columns != tile.width || span.rows != tile.height) {
                         state.board.resizeFolder(tile.id, in: group.id, span: span, anchor: anchor)
@@ -1099,6 +1296,14 @@ struct TileHomeView: View {
             }
     }
 
+    private func boundedResizeFrame(_ frame: CGRect, tile: BoardPlacement<BoardTile>, group: GroupPlacement) -> CGRect {
+        let left = -CGFloat(tile.cell.x) * group.pitch
+        let top = -CGFloat(tile.cell.y) * group.pitch
+        let right = left + group.frame.width
+        let x = max(left, frame.minX), y = max(top, frame.minY)
+        return CGRect(x: x, y: y, width: min(right, frame.maxX) - x, height: frame.maxY - y)
+    }
+
     private func appIcon(_ app: AppItem, size: CGFloat) -> some View {
         Image(nsImage: state.icon(for: app)).resizable().aspectRatio(contentMode: .fit).frame(width: size, height: size)
     }
@@ -1106,7 +1311,7 @@ struct TileHomeView: View {
     private func groupDrag(_ item: GroupPlacement) -> some Gesture {
         DragGesture(minimumDistance: 5, coordinateSpace: .named(space))
             .onChanged { value in
-                guard checkDragUnlocked() else { return }
+                guard tileResize == nil, checkDragUnlocked() else { return }
                 drag.begin(at: value.startLocation, sourceFrame: drag.targetFrame(item.frame), icon: nil, outline: true)
                 drag.follow(value.location)
                 let target = groupTarget(at: value.location, excluding: item.id)
@@ -1214,22 +1419,20 @@ struct TileHomeView: View {
     }
 
     private func folderOutline(_ entry: FolderOutlineAnchor, area: GeometryProxy) -> some View {
-        let source = area[entry.bounds]
         let activeDestination = drag.destinationFolder ?? closingDestination
         let isDestination = activeDestination == .init(groupID: entry.group, tileID: entry.tile)
         let isSource = openedFolder?.group == entry.group && openedFolder?.tile == entry.tile
+        let morphSource = isDestination ? tileInWindow(entry.tile, groupID: entry.group)
+            : isSource ? openedFolder?.source : nil
         let progress = isDestination ? destinationProgress : isSource ? folderProgress : 0
         let folder = (isDestination || isSource)
             ? state.board.groups.first { $0.id == entry.group }?.tiles.first { $0.id == entry.tile }?.folder
             : nil
-        let count = folder?.apps.filter { state.library.hidden[$0] == nil }.count ?? 0
-        let extra = isDestination ? destinationIncomingIDs.filter { folder?.apps.contains($0) != true }.count : 0
-        let showsNames = state.options.appTileNamesVisible || (folder?.apps.contains {
-            FolderGroup.url(for: $0) != nil || WebTile.url(for: $0) != nil
-        } ?? false)
-        let layout = FolderPanelLayout(itemCount: count + extra, showsNames: showsNames, available: area.size)
-        let target = CGRect(x: (area.size.width - layout.width) / 2, y: (area.size.height - layout.height) / 2,
-                            width: layout.width, height: layout.height)
+        let incoming = isDestination ? destinationIncomingIDs : []
+        let ids = (folder?.apps.filter { state.library.hidden[$0] == nil && !incoming.contains($0) } ?? []) + incoming
+        let layout = folderPanelLayout(ids: ids, available: area.size)
+        let target = layout.frame(near: morphSource, in: area.size)
+        let source = morphSource ?? ((isDestination || isSource) ? target : area[entry.bounds])
         let board = drag.boardFrame
         return FolderOutline(progress: progress, source: source, target: target,
                              viewport: board, radius: entry.radius * drag.canvasScale,
@@ -1245,17 +1448,12 @@ struct TileHomeView: View {
                     .first(where: { $0.id == selection.tile })?.folder {
                     let apps = Dictionary(uniqueKeysWithValues: state.apps.map { ($0.id, $0) })
                     let ids = folder.apps.filter { state.library.hidden[$0] == nil }
-                    let showsNames = state.options.appTileNamesVisible || ids.contains {
-                        FolderGroup.url(for: $0) != nil || WebTile.url(for: $0) != nil
-                    }
-                    let layout = FolderPanelLayout(itemCount: ids.count, showsNames: showsNames, available: area.size)
-                    let target = CGRect(x: (area.size.width - layout.width) / 2,
-                                        y: (area.size.height - layout.height) / 2,
-                                        width: layout.width, height: layout.height)
+                    let layout = folderPanelLayout(ids: ids, available: area.size)
+                    let target = layout.frame(near: selection.source, in: area.size)
                     let source = selection.source ?? target
                     let routes = folderIconRoutes(ids, span: selection.span, source: source, target: target, layout: layout)
                     FolderMorphScene(progress: folderProgress, source: source, target: target,
-                                     radius: folderMorphRadius(folder, apps: apps, span: selection.span, size: source.size),
+                                     radius: folderMorphRadius(size: source.size),
                                      onBackdrop: dismissFolder, flyingIDs: Set(routes.map(\.id)),
                                      flight: { folderFlight(routes, apps: apps, progress: $0) }) {
                         collapsedFolderContents(folder, apps: apps, span: selection.span, size: source.size)
@@ -1304,19 +1502,15 @@ struct TileHomeView: View {
         let incoming = destinationIncomingIDs
         let ids = folder?.apps.filter { !incoming.contains($0) && state.library.hidden[$0] == nil } ?? []
         let apps = Dictionary(uniqueKeysWithValues: state.apps.map { ($0.id, $0) })
-        let named = state.options.appTileNamesVisible || ids.contains {
-            FolderGroup.url(for: $0) != nil || WebTile.url(for: $0) != nil
-        }
-        let layout = FolderPanelLayout(itemCount: ids.count + incoming.count, showsNames: named, available: available)
-        let target = CGRect(x: (available.width - layout.width) / 2, y: (available.height - layout.height) / 2,
-                            width: layout.width, height: layout.height)
-        let source = tileInWindow(destination.tileID, groupID: destination.groupID) ?? target
+        let layout = folderPanelLayout(ids: ids + incoming, available: available)
+        let tileFrame = tileInWindow(destination.tileID, groupID: destination.groupID)
+        let target = layout.frame(near: tileFrame, in: available)
+        let source = tileFrame ?? target
         let selection = FolderSelection(group: destination.groupID, tile: destination.tileID, source: source,
                                         span: TileSpan(columns: tile?.width ?? 1, rows: tile?.height ?? 1))
         let routes = folderIconRoutes(ids, span: selection.span, source: source, target: target, layout: layout)
         return FolderMorphScene(progress: reduceMotion ? 1 : destinationProgress, source: source, target: target,
-                                radius: folder.map { folderMorphRadius($0, apps: apps, span: selection.span, size: source.size) }
-                                    ?? CGFloat(state.options.tileCornerRadius), onBackdrop: {}, flyingIDs: Set(routes.map(\.id)),
+                                radius: folderMorphRadius(size: source.size), onBackdrop: {}, flyingIDs: Set(routes.map(\.id)),
                                 flight: { folderFlight(routes, apps: apps, progress: $0) }) {
             if let folder { collapsedFolderContents(folder, apps: apps, span: selection.span, size: source.size) }
         } expanded: {
@@ -1337,6 +1531,11 @@ struct TileHomeView: View {
             .frame(width: layout.width, height: layout.height, alignment: .top)
         }
         .allowsHitTesting(false)
+        .onChange(of: target) { _, frame in
+            guard drag.destinationFolder == destination else { return }
+            drag.destinationPanelFrame = frame
+            drag.destinationColumns = layout
+        }
         .task(id: destination) {
             guard drag.destinationFolder == destination else { return }
             closingDestination = nil
@@ -1362,7 +1561,6 @@ struct TileHomeView: View {
         let inset = folderPreviewInset(size: preview, gap: gap)
         let cell = max(1, min((preview.width - 2 * inset - CGFloat(columns - 1) * gap) / CGFloat(columns),
                               (preview.height - 2 * inset - CGFloat(rows - 1) * gap) / CGFloat(rows)))
-        let iconScale = min(1, state.options.iconScale * 1.05)
         let columnStep = columns > 1 ? (preview.width - 2 * inset - cell) / CGFloat(columns - 1) : 0
         let rowStep = rows > 1 ? (preview.height - 2 * inset - cell) / CGFloat(rows - 1) : 0
         let gridTop = target.minY + FolderPanelLayout.topPadding + FolderPanelLayout.headerHeight + FolderPanelLayout.headerGap
@@ -1373,14 +1571,14 @@ struct TileHomeView: View {
             let slot = layout.slotFrame(index, in: panelGrid)
             // Offscreen destination icons belong to the scrolling grid, not the animation.
             guard slot.minY + FolderPanelLayout.iconSide <= panelGrid.maxY else { break }
-            let stack = !mini && index == columns * rows - 1 && ids.count > columns * rows
+            let stack = index == FolderPanelLayout.previewStackIndex(itemCount: ids.count, capacity: columns * rows)
             let start = CGPoint(x: source.minX + (columns == 1 ? preview.width / 2 : inset + cell / 2 + CGFloat(index % columns) * columnStep),
                                 y: source.minY + (rows == 1 ? preview.height / 2 : inset + cell / 2 + CGFloat(index / columns) * rowStep))
-            let shift = stack ? cell * iconScale * 0.105 : 0
+            let shift = stack ? cell * 0.105 : 0
             routes.append(FolderIconRoute(id: id, source: CGPoint(x: start.x - shift, y: start.y + shift),
                                           target: CGPoint(x: slot.midX, y: slot.minY + FolderPanelLayout.iconSide / 2),
-                                          sourceSize: cell * iconScale * (stack ? 0.78 : 1),
-                                          targetSize: FolderPanelLayout.iconSide * iconScale))
+                                          sourceSize: cell * (stack ? 0.78 : 1),
+                                          targetSize: FolderPanelLayout.iconSide))
         }
         return routes
     }
@@ -1481,9 +1679,9 @@ struct TileHomeView: View {
                 } label: {
                     VStack(spacing: 4) {
                         let side = FolderPanelLayout.iconSide
-                        folderGridIcon(id, apps: apps, size: side * min(1, state.options.iconScale * 1.05))
+                        folderGridIcon(id, apps: apps, size: side)
                             .frame(width: side, height: side)
-                        if local != nil || web != nil || state.options.appTileNamesVisible {
+                        if local != nil || web != nil || state.options.folderAppNamesVisible {
                             Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1)
                         }
                     }
@@ -1523,7 +1721,7 @@ struct TileHomeView: View {
                 if drag.active, !drag.showsFolderBoard, drag.folderScrollDirection != 0,
                    let source = drag.folderReorder?.source {
                     if drag.batch.isEmpty {
-                        withAnimation(insertionMotion) {
+                        withAnimation(insertionPreviewMotion) {
                             drag.reorderFolderPreview(source: source, items: ids, layout: layout, at: drag.pointer, final: true)
                         }
                     } else {
@@ -1540,13 +1738,21 @@ struct TileHomeView: View {
         return drag.batch.isEmpty ? [item] : drag.batch.map(\.id)
     }
 
+    private func folderPanelLayout(ids: [String], available: CGSize) -> FolderPanelLayout {
+        let showsNames = state.options.folderAppNamesVisible || ids.contains {
+            FolderGroup.url(for: $0) != nil || WebTile.url(for: $0) != nil
+        }
+        return FolderPanelLayout(itemCount: ids.count, showsNames: showsNames, available: available)
+    }
+
     private func destinationPreview(_ ids: [String]) -> [String] {
         var preview = ids
         preview.insert(contentsOf: destinationIncomingIDs, at: min(ids.count, drag.destinationInsertion ?? ids.count))
         return preview
     }
 
-    private func folderIcon(_ folder: TileFolder, apps: [String: AppItem], columns: Int, rows: Int) -> some View {
+    private func folderIcon(_ folder: TileFolder, apps: [String: AppItem], columns: Int, rows: Int,
+                            activate: ((String?) -> Void)? = nil) -> some View {
         let miniature = columns == 1 && rows == 1
         let gridColumns = miniature ? 3 : columns
         let gridRows = miniature ? 3 : rows
@@ -1557,6 +1763,7 @@ struct TileHomeView: View {
             if slots.isEmpty {
                 Image(systemName: "folder.fill").foregroundStyle(Color.accentColor)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
             } else {
                 let gap: CGFloat = miniature ? 1.2 : 2.6
                 let inset = folderPreviewInset(size: area.size, gap: gap)
@@ -1564,7 +1771,6 @@ struct TileHomeView: View {
                     (area.size.width - 2 * inset - CGFloat(gridColumns - 1) * gap) / CGFloat(gridColumns),
                     (area.size.height - 2 * inset - CGFloat(gridRows - 1) * gap) / CGFloat(gridRows)
                 ))
-                let icon = cell * min(1, state.options.iconScale * 1.05)
                 let gridWidth = max(CGFloat(gridColumns) * cell, gridColumns > 1 ? area.size.width - 2 * inset : cell)
                 let gridHeight = max(CGFloat(gridRows) * cell, gridRows > 1 ? area.size.height - 2 * inset : cell)
                 let xGap = gridColumns > 1 ? (gridWidth - CGFloat(gridColumns) * cell) / CGFloat(gridColumns - 1) : 0
@@ -1572,18 +1778,37 @@ struct TileHomeView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(cell), spacing: xGap), count: gridColumns), spacing: yGap) {
                     ForEach(Array(slots.enumerated()), id: \.offset) { index, id in
                         Group {
-                            if !miniature, index == capacity - 1, ids.count > capacity {
-                                ZStack {
+                            if index == FolderPanelLayout.previewStackIndex(itemCount: ids.count, capacity: capacity) {
+                                let stack = ZStack {
                                     ForEach(Array(ids.dropFirst(index).prefix(3).enumerated()).reversed(), id: \.offset) { layer, extra in
-                                        folderGridIcon(extra, apps: apps, size: icon * 0.78)
-                                            .offset(x: CGFloat(layer - 1) * icon * 0.105, y: CGFloat(1 - layer) * icon * 0.105)
+                                        folderGridIcon(extra, apps: apps, size: cell * 0.78)
+                                            .offset(x: CGFloat(layer - 1) * cell * 0.105, y: CGFloat(1 - layer) * cell * 0.105)
                                     }
                                 }
+                                if let activate {
+                                    Button { activate(nil) } label: {
+                                        stack.frame(width: cell, height: cell).contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("打开文件夹 \(folder.name)")
+                                } else {
+                                    stack.allowsHitTesting(false)
+                                }
+                            } else if let activate {
+                                let label = state.tileCatalog.entries[id]?.name ?? apps[id]?.name
+                                    ?? FolderGroup.url(for: id)?.lastPathComponent ?? WebTile.url(for: id)?.host ?? id
+                                Button { activate(id) } label: {
+                                    folderGridIcon(id, apps: apps, size: cell)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(label)
+                                .help(label)
                             } else {
-                                folderGridIcon(id, apps: apps, size: icon)
+                                folderGridIcon(id, apps: apps, size: cell)
+                                    .allowsHitTesting(false)
                             }
                         }
-                        .frame(width: icon, height: icon)
                         .frame(width: cell, height: cell)
                     }
                 }
@@ -1591,43 +1816,22 @@ struct TileHomeView: View {
                 .frame(width: area.size.width, height: area.size.height)
             }
         }
-        .allowsHitTesting(false)
     }
 
     private func folderPreviewInset(size: CGSize, gap: CGFloat) -> CGFloat {
         max(gap, min(size.width, size.height) * 0.055, CGFloat(state.options.tileCornerRadius) * 0.33)
     }
 
-    private func folderMorphRadius(_ folder: TileFolder, apps: [String: AppItem], span: TileSpan, size: CGSize) -> CGFloat {
+    private func folderMorphRadius(size: CGSize) -> CGFloat {
         let scale = max(0.001, drag.canvasScale)
-        let unscaled = CGSize(width: size.width / scale, height: size.height / scale)
-        return folderCornerRadius(folder, apps: apps, span: span, size: unscaled) * scale
-    }
-
-    private func folderCornerRadius(_ folder: TileFolder, apps: [String: AppItem], span: TileSpan, size: CGSize) -> CGFloat {
-        let mini = span.columns == 1 && span.rows == 1
-        let columns = mini ? 3 : span.columns, rows = mini ? 3 : span.rows
-        let gap: CGFloat = mini ? 1.2 : 2.6
-        let titleSpace: CGFloat = state.options.folderTileNamesVisible ? (span.columns == 1 || span.rows == 1 ? 15 : 20) : 0
-        let preview = CGSize(width: size.width, height: max(1, size.height - titleSpace))
-        let inset = folderPreviewInset(size: preview, gap: gap)
-        let cell = max(1, min((preview.width - 2 * inset - CGFloat(columns - 1) * gap) / CGFloat(columns),
-                              (preview.height - 2 * inset - CGFloat(rows - 1) * gap) / CGFloat(rows)))
-        let icon = cell * min(1, state.options.iconScale * 1.05)
-        let visible = folder.apps.filter { state.library.hidden[$0] == nil }
-        let corners = Set([0, columns - 1, (rows - 1) * columns, columns * rows - 1])
-        let ratios = corners.compactMap { index in
-            visible.indices.contains(index) ? apps[visible[index]].map { state.folderIconCornerRatio(for: $0) } : nil
-        }
-        guard !ratios.isEmpty else { return state.options.tileCornerRadius(shortSide: min(size.width, size.height)) }
-        return min(min(size.width, size.height) / 2, inset + (cell - icon) / 2 + icon * (ratios.reduce(0, +) / CGFloat(ratios.count)))
+        return state.options.tileCornerRadius(shortSide: min(size.width, size.height) / scale) * scale
     }
 
     @ViewBuilder
     private func folderGridIcon(_ id: String, apps: [String: AppItem], size: CGFloat) -> some View {
             Group {
         if let app = apps[id] {
-                Image(nsImage: state.folderPreviewIcon(for: app))
+                Image(nsImage: state.compactIcon(for: app))
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: size, height: size)
@@ -1699,7 +1903,7 @@ struct TileHomeView: View {
         if let folderLayout, !drag.showsFolderBoard {
             let outside = !drag.folderFrame.insetBy(dx: 10, dy: 10).contains(point)
             drag.watchFolderExit(outside: outside) {
-                withAnimation(insertionMotion) { drag.folderReorder = nil }
+                withAnimation(insertionPreviewMotion) { drag.folderReorder = nil }
                 drag.showsFolderBoard = true
                 updateBatchDrag(at: drag.pointer, lead: lead, folderItems: folderItems, folderLayout: folderLayout)
             }
@@ -1715,7 +1919,7 @@ struct TileHomeView: View {
                 preview.insert(contentsOf: moving, at: min(index, order.count))
                 let frame = folderLayout.slotFrame(index, in: drag.folderGridFrame)
                 if drag.folderReorder?.order != preview {
-                    withAnimation(insertionMotion) {
+                    withAnimation(insertionPreviewMotion) {
                         drag.folderReorder = .init(source: lead.id, order: preview, point: point, destination: frame)
                     }
                 }
@@ -1755,7 +1959,6 @@ struct TileHomeView: View {
 
     private func batchMergeTarget(at point: CGPoint, lead: TileSelection) -> (GroupPlacement, BoardPlacement<BoardTile>)? {
         guard !drag.batchContainsFolder,
-              insertionTarget(at: point, excluding: lead.id) == nil,
               let (group, target) = mergeTarget(at: point, excluding: lead.id),
               !drag.batch.contains(where: { $0.id == target.id || ($0.groupID == group.id && $0.folderID == target.id) })
         else { return nil }
@@ -1765,13 +1968,15 @@ struct TileHomeView: View {
     private func batchPlan(at point: CGPoint, lead: TileSelection)
         -> (group: GroupPlacement, cell: TileCell?, insertion: TileInsertion)? {
         guard drag.boardFrame.contains(point), let tile = state.board.tile(for: drag.batch.first ?? lead) else { return nil }
+        if let footer = groupFooterDrop(at: point, size: tile.size, span: tile.customSpan,
+                                        excluding: Set(drag.batch.filter { $0.folderID == nil }.map(\.id))) { return footer }
         if let (group, seam) = insertionTarget(at: point, excluding: lead.id) { return (group, nil, .before(seam)) }
         let canvas = drag.canvasPoint(point)
         guard let group = closestGroup(to: canvas) else { return nil }
         if !group.usesFreePlacement { return (group, nil, group.insertion(at: canvas, excluding: lead.id)) }
         let selected = Set(drag.batch.filter { $0.groupID == group.id && $0.folderID == nil }.map(\.id))
         let remaining = group.excludingFromDrop(selected)
-        let cell = remaining.nearestSlot(to: canvas, size: tile.size, span: tile.folderSpan)
+        let cell = remaining.nearestSlot(to: canvas, size: tile.size, span: tile.customSpan, isFolder: tile.folder != nil)
         return (group, cell, .end)
     }
 
@@ -1830,7 +2035,7 @@ struct TileHomeView: View {
         }
     }
 
-    private func tileDropPlan(at pointer: CGPoint, excluding id: String, size: TileSize, span: TileSpan?)
+    private func tileDropPlan(at pointer: CGPoint, excluding id: String, size: TileSize, span: TileSpan?, isFolder: Bool)
         -> (group: GroupPlacement, cell: TileCell?, insertion: TileInsertion)? {
         guard drag.boardFrame.contains(pointer) else { return nil }
         let center = drag.canvasPoint(drag.ghostCenter)
@@ -1847,16 +2052,109 @@ struct TileHomeView: View {
             $0.frame.maxY < $1.frame.maxY
         }) else { return nil }
         if !state.board.autoAlignApps {
-            return (group, group.nearestSlot(to: center, size: size, span: span, excluding: id), .end)
+            return (group, group.nearestSlot(to: center, size: size, span: span, excluding: id, isFolder: isFolder), .end)
         }
         guard center.y >= group.frame.minY + GroupPlacement.titleHeight else {
             let first = group.tiles.first { $0.id != id }
             return (group, nil, first.map { .before($0.id) } ?? .end)
         }
-        if let cell = group.freeFolderSlot(at: center, size: size, span: span, excluding: id) {
+        if isFolder, let cell = group.freeFolderSlot(at: center, size: size, span: span, excluding: id) {
             return (group, cell, .end)
         }
         return (group, nil, group.insertion(at: center, excluding: id))
+    }
+
+    private func groupFooterDrop(at pointer: CGPoint, size: TileSize, span: TileSpan?, excluding ids: Set<String>)
+        -> (group: GroupPlacement, cell: TileCell?, insertion: TileInsertion)? {
+        guard drag.boardFrame.contains(pointer) else { return nil }
+        let point = drag.canvasPoint(pointer)
+        let groups = state.groups
+        let displayed = groups.map { drag.insertionPreview?.placements[$0.id] ?? $0 }
+        guard let displayedGroup = GroupPlacement.insertionGroup(at: point, in: displayed,
+                                                                 gap: CGFloat(state.options.groupGap),
+                                                                 allowsBottomExtension: true),
+              let group = groups.first(where: { $0.id == displayedGroup.id }) else { return nil }
+        let centerX = drag.canvasPoint(drag.ghostCenter).x - (displayedGroup.frame.minX - group.frame.minX)
+        let cell = group.bottomInsertionCell(at: centerX, size: size, span: span, excluding: ids)
+        let footerY = displayedGroup.frame.minY + GroupPlacement.titleHeight
+            + max(0, CGFloat(cell.y) * group.pitch - CGFloat(group.tileGap))
+        guard point.y >= footerY else { return nil }
+        return (group, cell, .end)
+    }
+
+    private func footprintDrop(at pointer: CGPoint, from origin: CGRect?, source: UUID?, excluding id: String, size: TileSize,
+                               span: TileSpan?, isFolder: Bool)
+        -> (group: GroupPlacement, cell: TileCell?, insertion: TileInsertion)? {
+        guard drag.boardFrame.contains(pointer) else { return nil }
+        let center = drag.canvasPoint(drag.ghostCenter)
+        let point = drag.canvasPoint(pointer)
+        let groups = state.groups
+        let displayed = groups.map { drag.insertionPreview?.placements[$0.id] ?? $0 }
+        let owner = GroupPlacement.insertionGroup(at: point, in: displayed,
+                                                  gap: CGFloat(state.options.groupGap), allowsBottomExtension: true)
+        if let source, origin != nil, let group = groups.first(where: { $0.id == source }) {
+            if owner?.id == source, let cell = group.columnInsertion(at: center, excluding: id) {
+                return (group, cell, .inColumn)
+            }
+            if owner == nil || owner?.id == source,
+               let insertion = group.lateralInsertion(at: point, center: center, excluding: id) {
+                return (group, insertion.cell, insertion.insertion)
+            }
+        }
+        let trailing = groups.compactMap { group -> (GroupPlacement, TileCell, TileInsertion, CGFloat)? in
+            guard let placement = group.edgeInsertion(at: point, size: size, span: span, excluding: id),
+                  case .after = placement.insertion else { return nil }
+            return (group, placement.cell, placement.insertion, placement.distance)
+        }.min { $0.3 < $1.3 }
+        if let trailing { return (trailing.0, trailing.1, trailing.2) }
+        guard let group = groups.first(where: { $0.frame.contains(center) }) else { return nil }
+        guard let insertion = group.footprintInsertion(at: center, from: origin, size: size, span: span,
+                                                      excluding: id, isFolder: isFolder) else { return nil }
+        if let pointed = GroupPlacement.insertionGroup(at: point, in: displayed, gap: 0, allowsBottomExtension: false),
+           pointed.id != group.id { return nil }
+        return (group, insertion.cell, insertion.insertion)
+    }
+
+    private func explicitGridInsertion(at pointer: CGPoint, excluding id: String, size: TileSize, span: TileSpan?,
+                                       isFolder: Bool)
+        -> (group: GroupPlacement, cell: TileCell?, insertion: TileInsertion)? {
+        guard drag.boardFrame.contains(pointer) else { return nil }
+        let point = drag.canvasPoint(pointer)
+        let groups = state.groups
+        let edge = groups.compactMap { group in
+            group.edgeInsertion(at: point, size: size, span: span, excluding: id).map { (group: group, placement: $0) }
+        }.min { $0.placement.distance < $1.placement.distance }
+        if let edge {
+            return (edge.group, edge.placement.cell, edge.placement.insertion)
+        }
+        let center = drag.canvasPoint(drag.ghostCenter)
+        if isFolder {
+            guard let group = groups.first(where: { !$0.usesFreePlacement && $0.frame.contains(point) }),
+                  let target = group.tiles.first(where: { $0.id != id && group.frame(for: $0).contains(point) }),
+                  target.cell.x + min(span?.columns ?? size.width, group.group.width) <= group.group.width
+            else { return nil }
+            // Whole folders occupy the indicated grid position and reflow the
+            // tile underneath, just as an explicit insert at that tile's edge.
+            return (group, target.cell, .before(target.id))
+        }
+        let displayed = groups.map { drag.insertionPreview?.placements[$0.id] ?? $0 }
+        let destination = GroupPlacement.insertionGroup(at: point, in: displayed,
+                                                        gap: CGFloat(state.options.groupGap), allowsBottomExtension: true)
+        let group = groups.first { $0.id == destination?.id } ?? groups.first { $0.frame.contains(center) }
+        guard let group,
+              let cell = group.overlappingInsertionCell(at: center, size: size, span: span, excluding: id,
+                                                        canDisplaceOne: true,
+                                                        allowsBottomExtension: true) else { return nil }
+        return (group, cell, .end)
+    }
+
+    private func dragIsAtOrigin(pointer: CGPoint, sourceRect: CGRect?, fromFolder: String?) -> Bool {
+        guard fromFolder == nil, let sourceRect else { return false }
+        let center = drag.canvasPoint(drag.ghostCenter)
+        let mouse = drag.canvasPoint(pointer)
+        let margin = CGFloat(state.options.tileSize + state.options.tileGap) * 0.42
+        return sourceRect.contains(mouse) && abs(center.x - sourceRect.midX) < margin
+            && abs(center.y - sourceRect.midY) < margin
     }
 
     private func tileDrag(id: String, from source: UUID?, fromFolder: String? = nil, size: TileSize = .medium,
@@ -1865,7 +2163,7 @@ struct TileHomeView: View {
                           snapshot: (() -> NSImage?)? = nil) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(space))
             .onChanged { value in
-                guard resizingFolder == nil, checkDragUnlocked() else { return }
+                guard resizingFolder == nil, tileResize == nil, checkDragUnlocked() else { return }
                 let lead = TileSelection(groupID: source, id: id, folderID: fromFolder)
                 if !drag.active {
                     if selectedTiles.contains(lead) {
@@ -1896,7 +2194,7 @@ struct TileHomeView: View {
                 if fromFolder != nil, !drag.showsFolderBoard {
                     let outside = !drag.folderFrame.insetBy(dx: 10, dy: 10).contains(value.location)
                     drag.watchFolderExit(outside: outside) {
-                        withAnimation(insertionMotion) { drag.folderReorder = nil }
+                        withAnimation(insertionPreviewMotion) { drag.folderReorder = nil }
                         drag.showsFolderBoard = true
                         if let (group, tile) = mergeTarget(at: drag.pointer, excluding: id),
                            tile.item.folder != nil, canMerge {
@@ -1907,28 +2205,50 @@ struct TileHomeView: View {
                 }
                 if let folderLayout, !drag.showsFolderBoard {
                     updateFolderEdgeScroll(at: value.location, panel: drag.folderFrame, layout: folderLayout)
-                    withAnimation(insertionMotion) {
+                    withAnimation(insertionPreviewMotion) {
                         drag.reorderFolderPreview(source: id, items: folderItems, layout: folderLayout, at: value.location)
                     }
                     if !reduceMotion { drag.attract(to: drag.folderReorder?.destination) }
                     return
                 }
                 if updateDestination(at: value.location) { return }
-                let target = canMerge ? mergeTarget(at: value.location, excluding: id) : nil
-                if let (group, tile) = target, tile.item.folder != nil,
-                   insertionTarget(at: value.location, excluding: id) == nil {
+                if dragIsAtOrigin(pointer: value.location, sourceRect: sourceRect, fromFolder: fromFolder) {
                     updateInsertionPreview(nil)
-                    drag.hoverFolder(.init(groupID: group.id, tileID: tile.id), item: id)
-                    let frame = drag.targetFrame(group.frame(for: tile))
-                    drag.highlight(frame)
-                    if !reduceMotion { drag.attract(to: frame) }
+                    drag.appMergeTarget = nil
+                    drag.firstColumnMergeReach = nil
+                    drag.cancelAppMergePause()
+                    drag.hoverFolder(nil)
+                    drag.highlight(nil)
                     return
                 }
+                if canMerge, let (group, tile) = mergeTarget(at: value.location, excluding: id, draggedSize: sourceRect?.size) {
+                    let target = TileDragPreview.FolderTarget(groupID: group.id, tileID: tile.id)
+                    if needsMergePause(target, draggedSize: sourceRect?.size), drag.appMergeTarget != target {
+                        drag.waitForAppMerge(target) {
+                            guard !state.board.locked,
+                                  let (group, tile) = mergeTarget(at: drag.pointer, excluding: id, draggedSize: sourceRect?.size),
+                                  group.id == target.groupID, tile.id == target.tileID else { return }
+                            previewMerge(group: group, tile: tile, movingID: id)
+                        }
+                    } else {
+                        drag.cancelAppMergePause()
+                        previewMerge(group: group, tile: tile, movingID: id)
+                        return
+                    }
+                } else {
+                    drag.cancelAppMergePause()
+                }
+                drag.appMergeTarget = nil
                 drag.hoverFolder(nil)
-                let overApp = target != nil && insertionTarget(at: value.location, excluding: id) == nil
-                let plan = snapshot != nil || !state.board.autoAlignApps && !overApp
-                    ? tileDropPlan(at: value.location, excluding: id, size: size, span: span)
-                    : proposedInsertion(at: value.location, excluding: id, canMerge: canMerge).map { ($0.0, nil, $0.1) }
+                let direct = footprintDrop(at: value.location, from: sourceRect, source: source, excluding: id, size: size,
+                                           span: span, isFolder: snapshot != nil)
+                let explicitInsertion = direct
+                    ?? groupFooterDrop(at: value.location, size: size, span: span, excluding: [id])
+                    ?? explicitGridInsertion(at: value.location, excluding: id, size: size, span: span,
+                                              isFolder: snapshot != nil)
+                let plan = explicitInsertion ?? (snapshot != nil || !state.board.autoAlignApps
+                    ? tileDropPlan(at: value.location, excluding: id, size: size, span: span, isFolder: snapshot != nil)
+                    : proposedInsertion(at: value.location, excluding: id).map { ($0.0, nil, $0.1) })
                 if let (group, cell, insertion) = plan {
                     let current = drag.insertionPreview
                     if current?.groupID != group.id || current?.insertion != insertion || current?.cell != cell {
@@ -1947,15 +2267,14 @@ struct TileHomeView: View {
                     drag.highlight(nil)
                 } else {
                     updateInsertionPreview(nil)
-                    let frame = target.map { drag.targetFrame($0.0.frame(for: $0.1)) }
-                    drag.highlight(frame)
+                    drag.highlight(nil)
                     if !reduceMotion {
-                        if let frame { drag.attract(to: frame) }
-                        else if let group = closestGroup(to: drag.canvasPoint(value.location)),
-                                group.group.manual, group.frame.contains(drag.canvasPoint(value.location)) {
-                            let cell = group.nearestSlot(to: drag.canvasPoint(drag.ghostCenter), size: size, span: span, excluding: id)
+                        if let group = closestGroup(to: drag.canvasPoint(value.location)),
+                           group.group.manual, group.frame.contains(drag.canvasPoint(value.location)) {
+                            let cell = group.nearestSlot(to: drag.canvasPoint(drag.ghostCenter), size: size, span: span,
+                                                         excluding: id, isFolder: snapshot != nil)
                             let x = min(span?.columns ?? size.width, group.group.width)
-                            let y = min(span?.rows ?? size.height, group.group.width)
+                            let y = min(span?.rows ?? size.height, snapshot != nil ? group.group.width : BoardTile.maximumTileSpan)
                             let slot = CGRect(x: group.frame.minX + CGFloat(cell.x) * group.pitch,
                                               y: group.frame.minY + GroupPlacement.titleHeight + CGFloat(cell.y) * group.pitch,
                                               width: CGFloat(x) * group.pitch - CGFloat(group.tileGap),
@@ -2020,10 +2339,36 @@ struct TileHomeView: View {
                     return
                 }
 
-                let droppingOntoTile = canMerge && mergeTarget(at: value.location, excluding: id) != nil
-                    && insertionTarget(at: value.location, excluding: id) == nil
-                if (snapshot != nil || !state.board.autoAlignApps && !droppingOntoTile),
-                   let plan = tileDropPlan(at: value.location, excluding: id, size: size, span: span) {
+                if dragIsAtOrigin(pointer: value.location, sourceRect: sourceRect, fromFolder: fromFolder) {
+                    updateInsertionPreview(nil)
+                    drag.finish(at: sourceRect.map(drag.targetFrame), animate: !reduceMotion)
+                    return
+                }
+                if canMerge, let (group, tile) = mergeTarget(at: value.location, excluding: id, draggedSize: sourceRect?.size),
+                   canCommitMerge(.init(groupID: group.id, tileID: tile.id), draggedSize: sourceRect?.size) {
+                    let folderID = withAnimation(reduceMotion ? nil : .easeOut(duration: 0.19)) { () -> String? in
+                        drag.insertionPreview = nil
+                        if tile.item.folder != nil {
+                            return state.board.putInFolder(id, from: source, fromFolder: fromFolder,
+                                                           folderID: tile.id, in: group.id) ? tile.id : nil
+                        }
+                        return state.board.mergeApps(id, from: source, fromFolder: fromFolder,
+                                                     onto: tile.id, in: group.id)
+                    }
+                    completeDrop(folderID, in: group.id, fromFolder: fromFolder, folding: true,
+                                 fallback: sourceRect)
+                    return
+                }
+                let direct = footprintDrop(at: value.location, from: sourceRect, source: source, excluding: id, size: size,
+                                           span: span, isFolder: snapshot != nil)
+                let explicitInsertion = direct
+                    ?? groupFooterDrop(at: value.location, size: size, span: span, excluding: [id])
+                    ?? explicitGridInsertion(at: value.location, excluding: id, size: size, span: span,
+                                              isFolder: snapshot != nil)
+                let gridDrop = explicitInsertion ?? ((snapshot != nil || !state.board.autoAlignApps)
+                    ? tileDropPlan(at: value.location, excluding: id, size: size, span: span, isFolder: snapshot != nil)
+                    : nil)
+                if let plan = gridDrop {
                     let placed = withAnimation(insertionMotion) {
                         let ok = state.board.placeTile(id, from: source, fromFolder: fromFolder, in: plan.group.id,
                                                        at: plan.cell, insertion: plan.insertion)
@@ -2035,7 +2380,7 @@ struct TileHomeView: View {
                 }
 
                 if let preview = drag.insertionPreview,
-                   let (group, insertion) = proposedInsertion(at: value.location, excluding: id, canMerge: canMerge),
+                   let (group, insertion) = proposedInsertion(at: value.location, excluding: id),
                    preview.groupID == group.id, preview.insertion == insertion {
                     let placed = withAnimation(insertionMotion) {
                         let ok = state.board.placeTile(id, from: source, fromFolder: fromFolder,
@@ -2049,25 +2394,12 @@ struct TileHomeView: View {
                 updateInsertionPreview(nil)
 
                 let seam = insertionTarget(at: value.location, excluding: id)
-                if seam == nil, canMerge, let (group, tile) = mergeTarget(at: value.location, excluding: id) {
-                    let folderID = withAnimation(reduceMotion ? nil : .easeOut(duration: 0.19)) { () -> String? in
-                        if tile.item.folder != nil {
-                            return state.board.putInFolder(id, from: source, fromFolder: fromFolder,
-                                                           folderID: tile.id, in: group.id) ? tile.id : nil
-                        }
-                        return state.board.mergeApps(id, from: source, fromFolder: fromFolder,
-                                                     onto: tile.id, in: group.id)
-                    }
-                    completeDrop(folderID, in: group.id, fromFolder: fromFolder, folding: true,
-                                 fallback: sourceRect)
-                    return
-                }
-
                 let pointer = drag.canvasPoint(value.location)
                 guard let group = seam?.0 ?? closestGroup(to: pointer) else { drag.finish(); return }
                 let onHeading = group.frame.contains(pointer) && pointer.y < group.frame.minY + GroupPlacement.titleHeight
                 let cell = seam == nil && group.usesFreePlacement && !onHeading
-                    ? group.nearestSlot(to: drag.canvasPoint(drag.ghostCenter), size: size, span: span, excluding: id)
+                    ? group.nearestSlot(to: drag.canvasPoint(drag.ghostCenter), size: size, span: span,
+                                        excluding: id, isFolder: snapshot != nil)
                     : nil
                 let insertion = seam.map { TileInsertion.before($0.1) }
                     ?? (group.usesFreePlacement || onHeading ? .end : group.insertion(at: pointer, excluding: id))
@@ -2099,7 +2431,7 @@ struct TileHomeView: View {
                 drag.attract(to: layout.slotFrame(index, in: drag.destinationGridFrame))
             }
             if drag.destinationInsertion != index {
-                withAnimation(insertionMotion) { drag.destinationInsertion = index }
+                withAnimation(insertionPreviewMotion) { drag.destinationInsertion = index }
             }
             return true
         }
@@ -2137,18 +2469,48 @@ struct TileHomeView: View {
         reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.56)
     }
 
-    private func updateInsertionPreview(_ preview: TileDragPreview.InsertionPreview?) {
-        if preview == nil, drag.insertionPreview == nil { return }
-        withAnimation(insertionMotion) { drag.insertionPreview = preview }
+    private var insertionPreviewMotion: Animation? {
+        reduceMotion ? nil : .spring(response: 0.37, dampingFraction: 0.60)
     }
 
-    private func proposedInsertion(at point: CGPoint, excluding id: String, canMerge: Bool)
+    private func updateInsertionPreview(_ preview: TileDragPreview.InsertionPreview?) {
+        if preview == nil, drag.insertionPreview == nil { return }
+        withAnimation(insertionPreviewMotion) { drag.insertionPreview = preview }
+    }
+
+    private func insertionPreviewShows(_ tileID: String, in groupID: UUID, at frame: CGRect) -> Bool {
+        guard let displayed = drag.insertionPreview?.placements[groupID],
+              let tile = displayed.tiles.first(where: { $0.id == tileID }) else { return false }
+        return displayed.frame(for: tile) == frame
+    }
+
+    private func needsMergePause(_ target: TileDragPreview.FolderTarget, draggedSize: CGSize?) -> Bool {
+        guard let draggedSize, let group = state.groups.first(where: { $0.id == target.groupID }) else { return false }
+        return group.requiresMergePause(for: target.tileID, draggedSize: draggedSize)
+    }
+
+    private func canCommitMerge(_ target: TileDragPreview.FolderTarget, draggedSize: CGSize?) -> Bool {
+        !needsMergePause(target, draggedSize: draggedSize) || drag.appMergeTarget == target
+    }
+
+    private func previewMerge(group: GroupPlacement, tile: BoardPlacement<BoardTile>, movingID: String) {
+        let target = TileDragPreview.FolderTarget(groupID: group.id, tileID: tile.id)
+        drag.appMergeTarget = tile.item.folder == nil ? target : nil
+        let frame = group.frame(for: tile)
+        if drag.appMergeTarget == nil || !insertionPreviewShows(tile.id, in: group.id, at: frame) {
+            updateInsertionPreview(nil)
+        }
+        drag.hoverFolder(target, item: tile.item.folder == nil ? nil : movingID)
+        let targetFrame = drag.targetFrame(frame)
+        drag.highlight(targetFrame)
+        if !reduceMotion { drag.attract(to: targetFrame) }
+    }
+
+    private func proposedInsertion(at point: CGPoint, excluding id: String)
         -> (GroupPlacement, TileInsertion)? {
         guard drag.boardFrame.contains(point) else { return nil }
         let groups = state.groups
         let seam = insertionTarget(at: point, excluding: id)
-        let tile = canMerge ? mergeTarget(at: point, excluding: id)?.1 : nil
-        if seam == nil, tile?.item.folder != nil { return nil }
         if let preview = drag.insertionPreview,
            hypot(preview.entryPoint.x - point.x, preview.entryPoint.y - point.y) <= max(2, 6 * drag.canvasScale),
            let group = groups.first(where: { $0.id == preview.groupID }) {
@@ -2159,8 +2521,7 @@ struct TileHomeView: View {
         }
         let canvas = drag.canvasPoint(point)
         guard let group = groups.first(where: { !$0.usesFreePlacement && $0.frame.contains(canvas) }),
-              canvas.y >= group.frame.minY + GroupPlacement.titleHeight,
-              tile == nil else { return nil }
+              canvas.y >= group.frame.minY + GroupPlacement.titleHeight else { return nil }
         return (group, group.insertion(at: canvas, excluding: id))
     }
 
@@ -2173,13 +2534,58 @@ struct TileHomeView: View {
         return (group, seam)
     }
 
-    private func mergeTarget(at point: CGPoint, excluding id: String) -> (GroupPlacement, BoardPlacement<BoardTile>)? {
+    private func mergeTarget(at point: CGPoint, excluding id: String, draggedSize: CGSize? = nil)
+        -> (GroupPlacement, BoardPlacement<BoardTile>)? {
         guard drag.boardFrame.contains(point) else { return nil }
-        let canvasPoint = drag.canvasPoint(point)
-        guard let group = state.groups.first(where: { $0.frame.contains(canvasPoint) }),
-              let tile = group.tileForMerge(at: canvasPoint), tile.id != id,
+        let pointer = drag.canvasPoint(point)
+        let groups = state.groups
+        if let draggedSize {
+            if let firstColumn = firstColumnMergeTarget(at: pointer, draggedSize: draggedSize, in: groups, excluding: id) {
+                return firstColumn
+            }
+            let center = drag.canvasPoint(drag.ghostCenter)
+            let footprint = CGRect(x: center.x - draggedSize.width / 2, y: center.y - draggedSize.height / 2,
+                                   width: draggedSize.width, height: draggedSize.height)
+            let displayed = groups.map { drag.insertionPreview?.placements[$0.id] ?? $0 }
+            if let (group, tile) = GroupPlacement.appMergeTarget(
+                at: pointer, footprint: footprint, in: displayed,
+                beforeInsertion: drag.insertionPreview == nil ? [] : groups, excluding: id
+            ),
+               state.library.hidden[tile.id] == nil,
+               !needsMergePause(.init(groupID: group.id, tileID: tile.id), draggedSize: draggedSize) {
+                return (group, tile)
+            }
+        }
+        let pointedGroup = groups.first { $0.frame.contains(pointer) }
+        guard let group = pointedGroup, let tile = group.tileForMerge(at: pointer, excluding: id),
+              draggedSize == nil || tile.item.folder != nil,
               state.library.hidden[tile.id] == nil else { return nil }
         return (group, tile)
+    }
+
+    private func firstColumnMergeTarget(at point: CGPoint, draggedSize: CGSize, in groups: [GroupPlacement],
+                                        excluding id: String) -> (GroupPlacement, BoardPlacement<BoardTile>)? {
+        if let tracked = drag.firstColumnMergeReach,
+           tracked.frame.contains(point),
+           let group = groups.first(where: { $0.id == tracked.target.groupID }),
+           group.allowsFirstColumnMerge(at: point, onto: tracked.target.tileID, excluding: id),
+           let tile = group.tiles.first(where: { $0.id == tracked.target.tileID }),
+           state.library.hidden[tile.id] == nil {
+            return (group, tile)
+        }
+        drag.firstColumnMergeReach = nil
+        for group in groups where group.frame.contains(point) {
+            let displayed = drag.insertionPreview?.placements[group.id]
+            for tile in group.tiles where tile.id != id && tile.cell.x == 0 && state.library.hidden[tile.id] == nil {
+                guard group.requiresMergePause(for: tile.id, draggedSize: draggedSize),
+                      group.allowsFirstColumnMerge(at: point, onto: tile.id, excluding: id) else { continue }
+                let reach = group.firstColumnMergeReach(for: tile, draggedSize: draggedSize, displayed: displayed)
+                guard reach.contains(point) else { continue }
+                drag.firstColumnMergeReach = (.init(groupID: group.id, tileID: tile.id), reach)
+                return (group, tile)
+            }
+        }
+        return nil
     }
 
     private func closestGroup(to point: CGPoint) -> GroupPlacement? {
@@ -2328,6 +2734,9 @@ private struct FolderItemButtonStyle: ButtonStyle {
 }
 
 struct FolderPanelLayout {
+    static func previewStackIndex(itemCount: Int, capacity: Int) -> Int? {
+        capacity > 0 && itemCount > capacity ? capacity - 1 : nil
+    }
     static let sidePadding: CGFloat = 17
     static let topPadding: CGFloat = 15
     static let bottomPadding: CGFloat = 15
@@ -2336,6 +2745,7 @@ struct FolderPanelLayout {
     static let columnGap: CGFloat = 8
     static let rowGap: CGFloat = 8
     static let iconSide: CGFloat = 53
+    private static let windowInset = CGSize(width: 12, height: 14)
 
     let columns: Int
     let width: CGFloat
@@ -2343,6 +2753,21 @@ struct FolderPanelLayout {
     let rowHeight: CGFloat
     let viewportHeight: CGFloat
     let scrolls: Bool
+
+    func frame(near source: CGRect?, in available: CGSize) -> CGRect {
+        func clampedOrigin(_ preferred: CGFloat, length: CGFloat, limit: CGFloat, inset: CGFloat) -> CGFloat {
+            let margin = min(inset, max(0, (limit - length) / 2))
+            return min(max(margin, preferred), max(margin, limit - length - margin))
+        }
+
+        let preferredX = (source?.midX ?? available.width / 2) - width / 2
+        let preferredY = source.map { $0.maxY - height } ?? (available.height - height) / 2
+        return CGRect(
+            x: clampedOrigin(preferredX, length: width, limit: available.width, inset: Self.windowInset.width),
+            y: clampedOrigin(preferredY, length: height, limit: available.height, inset: Self.windowInset.height),
+            width: width, height: height
+        )
+    }
 
     func slotFrame(_ index: Int, in grid: CGRect) -> CGRect {
         let width = max(1, (grid.width - CGFloat(columns - 1) * Self.columnGap) / CGFloat(columns))
@@ -2367,12 +2792,12 @@ struct FolderPanelLayout {
         columns = max(1, min(3, itemCount))
         let gridWidth = CGFloat(columns) * 74 + CGFloat(columns - 1) * Self.columnGap
         let naturalWidth = itemCount == 0 ? 235 : max(174, gridWidth + 2 * Self.sidePadding)
-        width = max(1, min(naturalWidth, available.width - 24))
+        width = max(1, min(naturalWidth, available.width - 2 * Self.windowInset.width))
         rowHeight = Self.iconSide + (showsNames ? 18 : 0)
         let rows = (itemCount + columns - 1) / columns
         let fullHeight = itemCount == 0 ? 52 : CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) * Self.rowGap
         let chrome = Self.headerHeight + Self.headerGap + Self.topPadding + Self.bottomPadding
-        let limit = max(1, min(350, available.height - 28 - chrome))
+        let limit = max(1, min(350, available.height - 2 * Self.windowInset.height - chrome))
         scrolls = itemCount > 0 && fullHeight > limit
         if scrolls {
             let halfIcon = Self.iconSide / 2
@@ -2439,6 +2864,88 @@ private struct ToolbarLockBubble<Search: View, Lock: View>: View, Animatable {
         .frame(width: width, height: middle * 2)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+private struct TileEdgeArtwork: View {
+    let artwork: TileIconArtwork.EdgeArtwork
+    let subject: CGRect
+
+    var body: some View {
+        Canvas(opaque: true) { context, size in
+            if let plate = artwork.solidExtension {
+                let tint = Color(red: plate.red, green: plate.green, blue: plate.blue)
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(tint))
+                context.draw(Image(nsImage: artwork.image), in: subject)
+                return
+            }
+            let left = subject.minX, right = subject.maxX
+            let top = subject.minY, bottom = subject.maxY
+            let outside = [
+                CGRect(x: left, y: 0, width: subject.width, height: top),
+                CGRect(x: left, y: bottom, width: subject.width, height: size.height - bottom),
+                CGRect(x: 0, y: top, width: left, height: subject.height),
+                CGRect(x: right, y: top, width: size.width - right, height: subject.height),
+                CGRect(x: 0, y: 0, width: left, height: top),
+                CGRect(x: right, y: 0, width: size.width - right, height: top),
+                CGRect(x: 0, y: bottom, width: left, height: size.height - bottom),
+                CGRect(x: right, y: bottom, width: size.width - right, height: size.height - bottom)
+            ]
+            for (strip, rect) in zip(artwork.slices, outside) where rect.width > 0 && rect.height > 0 {
+                context.draw(Image(nsImage: strip), in: rect.insetBy(dx: -0.5, dy: -0.5))
+            }
+            let fade = min(14, subject.width * 0.24)
+            blendEdge(context, color: artwork.edgeColors[0], rect: CGRect(x: 0, y: 0, width: size.width, height: top),
+                      from: CGPoint(x: 0, y: top), to: CGPoint(x: 0, y: top - fade))
+            blendEdge(context, color: artwork.edgeColors[1],
+                      rect: CGRect(x: 0, y: bottom, width: size.width, height: size.height - bottom),
+                      from: CGPoint(x: 0, y: bottom), to: CGPoint(x: 0, y: bottom + fade))
+            blendEdge(context, color: artwork.edgeColors[2], rect: outside[2],
+                      from: CGPoint(x: left, y: 0), to: CGPoint(x: left - fade, y: 0))
+            blendEdge(context, color: artwork.edgeColors[3], rect: outside[3],
+                      from: CGPoint(x: right, y: 0), to: CGPoint(x: right + fade, y: 0))
+            context.draw(Image(nsImage: artwork.image), in: subject)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func blendEdge(_ context: GraphicsContext, color: AppIconColor, rect: CGRect, from: CGPoint, to: CGPoint) {
+        guard rect.width > 0, rect.height > 0, from != to else { return }
+        let tint = Color(red: color.red, green: color.green, blue: color.blue)
+        let horizontal = from.y == to.y
+        let length = horizontal ? rect.width : rect.height
+        let end = CGPoint(x: horizontal ? (to.x < from.x ? rect.minX : rect.maxX) : from.x,
+                          y: horizontal ? from.y : (to.y < from.y ? rect.minY : rect.maxY))
+        let transition = min(1, hypot(to.x - from.x, to.y - from.y) / length)
+        let gradient = Gradient(stops: [.init(color: .clear, location: 0),
+                                        .init(color: tint, location: transition),
+                                        .init(color: tint, location: 1)])
+        context.fill(Path(rect), with: .linearGradient(gradient, startPoint: from, endPoint: end))
+    }
+}
+
+private struct PageDotLiquid: Shape {
+    var from: CGFloat
+    var to: CGFloat
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let t = min(1, max(0, progress))
+        let pull = sin(.pi * t)
+        let direction: CGFloat = to >= from ? 1 : -1
+        let stretch = min(abs(to - from) * 0.35, 12) * pull
+        let center = from + (to - from) * t
+        let tail = center - direction * stretch * 0.84
+        let head = center + direction * stretch * 0.54
+        let height = 9 - 2.1 * pull
+        return Path(roundedRect: CGRect(x: min(tail, head) - 4.5, y: rect.midY - height / 2,
+                                        width: abs(head - tail) + 9, height: height),
+                    cornerRadius: height / 2)
     }
 }
 

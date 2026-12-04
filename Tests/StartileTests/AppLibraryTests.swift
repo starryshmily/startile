@@ -10,6 +10,100 @@ struct AppLibraryTests {
                 category: nil, installedAt: installed)
     }
 
+    @Test func pinMenuRanksExistingGroupsAndBreaksTiesInVisualOrder() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        board.addGroup(name: "开发者工具")
+        board.addGroup(name: "常用")
+        board.addGroup(name: "办公")
+        board.addGroup(name: "个人收藏", tiles: [BoardTile(id: "peer.finance")])
+        var options = BoardOptions()
+        options.columns = 2
+        let groups = board.placements(options: options)
+        let unordered = Array(groups.reversed())
+        let categories = ["peer.finance": "public.app-category.finance"]
+        let ranked = AppCategoryName.pinOrder(for: "public.app-category.finance", in: unordered,
+                                              appCategories: categories, excluding: "new.finance")
+        #expect(ranked.map(\.group.name) == ["办公", "个人收藏", "开发者工具", "常用"])
+        let fallback = AppCategoryName.pinOrder(for: nil, in: unordered, appCategories: categories, excluding: "unknown")
+        #expect(fallback.map(\.id) == groups.map(\.id))
+        #expect(board.groups.map(\.id) == groups.map(\.id))
+    }
+
+    @Test func editorWithoutDeclaredCategoryRanksCreativeGroupsFirst() throws {
+        let category = AppCategoryName.recommendationCategory(from: [
+            "CFBundleDocumentTypes": [
+                ["CFBundleTypeRole": "Editor", "LSHandlerRank": "Owner", "LSItemContentTypes": ["example.layered-image"]]
+            ]
+        ])
+        #expect(AppCategoryName.group(for: category) == .creativity)
+        let office = GroupPlacement(group: TileGroup(name: "效率与财务"), tileGap: 8)
+        let creative = GroupPlacement(group: TileGroup(name: "创意"), tileGap: 8)
+        let ranked = AppCategoryName.pinOrder(for: category, in: [office, creative], appCategories: [:], excluding: "editor")
+        #expect(ranked.first?.id == creative.id)
+        #expect(AppCategoryName.recommendationCategory(from: [
+            "CFBundleDocumentTypes": [["CFBundleTypeRole": "Viewer", "LSItemContentTypes": ["public.image"]]]
+        ]) == nil)
+    }
+
+    @Test func pinningChecksDestinationPageAndIncludesAppsInsideFolders() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        let app = "example.app"
+        board.addGroup(name: "First")
+        let first = try #require(board.groups.first?.id)
+        #expect(board.pinApp(app, on: 0, in: first))
+        #expect(board.addFolder(in: first, containing: app) != nil)
+        board.addGroup(name: "Second")
+        let second = try #require(board.groups.last?.id)
+        #expect(board.hasPinnedApp(app, on: 0))
+        #expect(!board.pinApp(app, on: 0, in: second))
+        #expect(!board.placeTile(app, in: second))
+        board.addPage(select: false)
+        #expect(board.pinApp(app, on: 1))
+        #expect(board.pageIndex == 0)
+        board.allowsDuplicateApps = true
+        #expect(board.pinApp(app, on: 0, in: second))
+        #expect(!board.pinApp(app, on: 0, in: second))
+        board.unpinApp(app, on: 0)
+        #expect(!board.hasPinnedApp(app, on: 0))
+        #expect(board.hasPinnedApp(app, on: 1))
+        board.selectPage(1)
+        board.toggleLock()
+        #expect(!board.pinApp("another.app", on: 1))
+    }
+
+    @Test func deletedPageReferencesCannotResolveWhileSurvivingPagesKeepTheirIdentity() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        board.addGroup(name: "First")
+        board.addPage()
+        board.addGroup(name: "Second")
+        let second = try #require(board.pageReferences.last)
+        board.deletePage()
+        #expect(board.pageIndex == 0)
+        #expect(board.index(forPageID: second.id) == nil)
+        #expect(board.placements(forPageID: second.id, options: BoardOptions()) == nil)
+        #expect(board.placements(forPage: second.index, options: BoardOptions()).isEmpty)
+
+        board.addPage()
+        let middle = board.pageID
+        board.addPage()
+        board.addGroup(name: "Third")
+        let third = board.pageID
+        board.selectPage(1)
+        board.deletePage()
+        #expect(board.index(forPageID: middle) == nil)
+        #expect(board.index(forPageID: third) == 1)
+        #expect(board.placements(forPageID: third, options: BoardOptions())?.first?.group.name == "Third")
+    }
+
     @Test func bulkDirectoryTimestampDoesNotMakeOlderAppsRecent() {
         let now = Date(timeIntervalSince1970: 600_000)
         let old = now.addingTimeInterval(-7 * 86_400)
