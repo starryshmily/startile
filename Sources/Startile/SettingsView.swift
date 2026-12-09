@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -6,6 +7,7 @@ struct SettingsView: View {
     @Bindable var state: LauncherState
     @State private var pendingImport: URL?
     @State private var showsHeightEditor = false
+    @State private var loginItemStatus = SMAppService.Status.notRegistered
     private var selection: Category { state.settingsCategory }
 
     enum Category: String, CaseIterable {
@@ -138,6 +140,10 @@ struct SettingsView: View {
                            reset: state.useScreenCornerRadius)
                 }
             case .tiles:
+                Section("分组名称") {
+                    switchSetting("允许同页分组重名", $state.options.allowsDuplicateGroupNames, defaultValue: false)
+                        .help("关闭时，同一页的分组名称必须不同。已有重名会自动加上数字后缀。")
+                }
                 Section("尺寸与间距") {
                     if state.board.locked { lockNote }
                     Group {
@@ -245,6 +251,19 @@ struct SettingsView: View {
                     }
                 }
             case .activation:
+                Section("启动") {
+                    switchSetting("登录时自动启动", loginItemEnabled, defaultValue: false)
+                        .help("登录 macOS 后自动打开 Startile。")
+                    if loginItemStatus == .requiresApproval {
+                        LabeledContent("等待 macOS 批准") {
+                            Button("打开登录项设置") { SMAppService.openSystemSettingsLoginItems() }
+                        }
+                    }
+                }
+                .onAppear(perform: refreshLoginItemStatus)
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                    refreshLoginItemStatus()
+                }
                 Section("菜单栏") {
                     switchSetting("在菜单栏显示图标", $state.showMenuBarIcon, defaultValue: false)
                         .help("从菜单栏快速打开面板、搜索应用、打开设置、重启或退出 Startile。")
@@ -271,11 +290,11 @@ struct SettingsView: View {
                                         .foregroundStyle(.secondary)
                                     Button("取消") { state.recordingShortcut = nil }
                                 } else {
-                                    Button(state.shortcut.display) { state.recordingShortcut = .panel }
+                                    Button(state.shortcut?.display ?? "录入快捷键…") { state.recordingShortcut = .panel }
                                         .help("点击后按下要录入的组合键")
                                         .accessibilityLabel("录入快捷键")
-                                    SettingResetButton(title: "唤起快捷键") { state.shortcut = .standard }
-                                        .disabled(state.shortcut == .standard)
+                                    SettingResetButton(title: "唤起快捷键") { state.shortcut = nil }
+                                        .disabled(state.shortcut == nil)
                                 }
                             }
                         }
@@ -367,6 +386,27 @@ struct SettingsView: View {
             })
             slider(title, value, range, defaultValue: defaultValue, fine: true, help: help)
         }
+    }
+
+    private var loginItemEnabled: Binding<Bool> {
+        Binding(get: {
+            loginItemStatus == .enabled || loginItemStatus == .requiresApproval
+        }, set: { enabled in
+            let service = SMAppService.mainApp
+            defer { refreshLoginItemStatus() }
+            let status = service.status
+            guard enabled != (status == .enabled || status == .requiresApproval) else { return }
+            do {
+                if enabled { try service.register() }
+                else { try service.unregister() }
+            } catch {
+                state.error = "无法更改登录时自动启动。\(error.localizedDescription)"
+            }
+        })
+    }
+
+    private func refreshLoginItemStatus() {
+        loginItemStatus = SMAppService.mainApp.status
     }
 
     private func switchSetting(_ title: String, _ value: Binding<Bool>, defaultValue: Bool) -> some View {

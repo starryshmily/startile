@@ -9,6 +9,12 @@ struct TileHomeView: View {
     @FocusState private var focusedGroup: UUID?
     @State private var editingName: UUID?
     @State private var nameDraft = ""
+    @State private var groupNameConflict = false
+    @State private var groupNameFieldFrame: CGRect = .null
+    @State private var groupRenameAttempts: [UUID: Int] = [:]
+    @State private var groupRenameHapticPulse = 0
+    @State private var groupRenameHapticTask: Task<Void, Never>?
+    private static let groupRenameBeat: TimeInterval = 0.060
     @State private var sidebarDragStart: Int?
     @State private var sidebarDividerHovered = false
     @State private var hoveredGroupMenu: UUID?
@@ -103,6 +109,7 @@ struct TileHomeView: View {
             .accessibilityHidden(true)
         }
         .overlay { DragPreview(preview: drag).allowsHitTesting(false).accessibilityHidden(true) }
+        .sensoryFeedback(.levelChange, trigger: groupRenameHapticPulse)
         .clipShape(panelShape)
         .overlay { panelShape.strokeBorder(.primary.opacity(0.13)).allowsHitTesting(false) }
         .coordinateSpace(.named(space))
@@ -114,9 +121,16 @@ struct TileHomeView: View {
                 guard let drag else { return false }
                 return !drag.active && drag.allowsTitleClicks
             }
-            state.groupTitleAt = { [weak drag] point in
-                guard let drag, drag.allowsTitleClicks, !drag.active, drag.boardFrame.contains(point) else { return nil }
-                return drag.titleFrames.first { $0.value.contains(point) }?.key
+            state.finishGroupRenameOutside = { point in
+                guard let id = editingName else { return true }
+                if let point, groupNameFieldFrame.contains(point) { return true }
+                return commitGroupName(id)
+            }
+            state.submitGroupRename = { onlyIfDuplicate in
+                guard let id = editingName, focusedGroup == id else { return false }
+                if onlyIfDuplicate, !state.board.groupNameConflicts(nameDraft, excluding: id) { return false }
+                _ = commitGroupName(id)
+                return true
             }
         }
         .onChange(of: state.board.pageID) { _, _ in editingName = nil; openedFolder = nil; folderNameDraft = nil; resizingFolder = nil; tileResize = nil; selectedTiles = []; drag.finish() }
@@ -140,12 +154,6 @@ struct TileHomeView: View {
             }
         }
         .onChange(of: openedFolder != nil) { _, opened in drag.allowsTitleClicks = !opened }
-        .onChange(of: state.renameRequest) { _, id in
-            if let id {
-                state.renameRequest = nil
-                renameGroup(id)
-            }
-        }
         .onChange(of: folderNameFocused) { _, focused in
             if !focused { commitFolderName() }
         }
@@ -163,7 +171,7 @@ struct TileHomeView: View {
         } message: { Text("此页的群组和磁贴固定项会被删除。") }
         .onChange(of: state.focusRequest) { _, _ in
             if openedFolder != nil { dismissFolder() }
-            if let id = editingName { commitGroupName(id) }
+            if let id = editingName, !commitGroupName(id) { return }
             searchFocused = true
         }
         .onChange(of: searchFocused, initial: true) { _, focused in state.searchIsFocused = focused }
@@ -192,8 +200,9 @@ struct TileHomeView: View {
             else if state.editing { state.editing = false }
             else { state.close?() }
         }
-        .alert("Startile", isPresented: Binding(get: { state.error != nil || state.showsLockNotice },
-                                                set: { if !$0 { state.dismissNotice() } })) {
+        .alert("Startile", isPresented: Binding(get: {
+            state.error != nil || state.showsLockNotice
+        }, set: { if !$0 { state.dismissNotice() } })) {
             if state.showsLockNotice {
                 let page = state.board.pageID
                 Button("解锁第 \(state.board.pageIndex + 1) 页") {
@@ -269,6 +278,7 @@ struct TileHomeView: View {
             }
             .animation(reduceMotion ? nil : .spring(response: 0.62, dampingFraction: 0.70), value: state.board.locked)
             Button {
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
                 guard !state.board.locked else {
                     if !reduceMotion { lockedEditAttempt += 1 }
                     return
@@ -296,6 +306,7 @@ struct TileHomeView: View {
             .accessibilityHint(state.board.locked ? "此页面已锁定" : "")
             .help(editLabel)
             Button {
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
                 state.openSettings?()
             } label: {
                 Image(systemName: "gearshape")
@@ -710,28 +721,42 @@ struct TileHomeView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 if editingName == item.id {
-                    TextField("群组名称", text: $nameDraft)
+                    TextField("群组名称", text: Binding(get: { nameDraft }, set: {
+                        nameDraft = $0
+                        groupNameConflict = false
+                    }))
                         .textFieldStyle(.roundedBorder)
                         .focused($focusedGroup, equals: item.id)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(space)) } action: {
+                            if editingName == item.id { groupNameFieldFrame = $0 }
+                        }
                         .onSubmit { commitGroupName(item.id) }
                         .task(id: item.id) {
                             await Task.yield()
                             if editingName == item.id { focusedGroup = item.id }
                         }
+                    if groupNameConflict {
+                        Text("名称已存在")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 } else if item.group.hidesLabel != true {
                     Text(item.group.name.isEmpty ? "新分组" : item.group.name)
                         .font(.callout.weight(.semibold)).lineLimit(1)
-                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                         .gesture(groupDrag(item))
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(space)) } action: {
-                            drag.titleFrames[item.id] = $0
-                        }
-                        .onDisappear { drag.titleFrames[item.id] = nil }
+                        .simultaneousGesture(TapGesture(count: 2).onEnded {
+                            guard !drag.active, drag.allowsTitleClicks else { return }
+                            renameGroup(item.id)
+                        })
                         .accessibilityAction(named: Text("重命名")) { renameGroup(item.id) }
                         .help("双击改名，拖动调整顺序")
+                } else {
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
                 ZStack {
                     Rectangle().fill(.clear)
                     groupMenu(item).opacity(hoveredGroupMenu == item.id ? 1 : 0)
@@ -785,21 +810,52 @@ struct TileHomeView: View {
             }.frame(width: display.frame.width, height: display.frame.height - GroupPlacement.titleHeight, alignment: .topLeading)
         }
         .frame(width: display.frame.width, height: display.frame.height, alignment: .topLeading)
+        .keyframeAnimator(initialValue: CGFloat.zero, trigger: groupRenameAttempts[item.id, default: 0]) { group, offset in
+            group.offset(x: offset)
+        } keyframes: { _ in
+            CubicKeyframe(-10, duration: Self.groupRenameBeat)
+            CubicKeyframe(7, duration: Self.groupRenameBeat)
+            CubicKeyframe(-3, duration: Self.groupRenameBeat)
+            CubicKeyframe(0, duration: Self.groupRenameBeat)
+        }
     }
 
     private func renameGroup(_ id: UUID) {
         guard state.requireUnlocked(), let group = state.board.groups.first(where: { $0.id == id }) else { return }
-        if let editingName, editingName != id { commitGroupName(editingName) }
+        if let editingName, editingName != id, !commitGroupName(editingName) { return }
         nameDraft = group.name
+        groupNameConflict = false
+        groupNameFieldFrame = .null
         editingName = id
     }
 
-    private func commitGroupName(_ id: UUID) {
-        guard editingName == id else { return }
-        let name = String(nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+    @discardableResult
+    private func commitGroupName(_ id: UUID) -> Bool {
+        guard editingName == id else { return true }
+        do {
+            try state.board.renameGroup(id, to: nameDraft)
+        } catch {
+            groupRenameHapticTask?.cancel()
+            let start = ContinuousClock.now
+            nameDraft = state.board.groups.first { $0.id == id }?.name ?? ""
+            groupNameConflict = true
+            focusedGroup = id
+            if !reduceMotion { groupRenameAttempts[id, default: 0] += 1 }
+            groupRenameHapticTask = Task { @MainActor in
+                let taps: [TrackpadHaptics.Tap] = [.firm, .medium, .light]
+                for (index, tap) in taps.enumerated() {
+                    do { try await Task.sleep(until: start + .seconds(Self.groupRenameBeat * Double(index + 1))) }
+                    catch { return }
+                    guard editingName == id else { return }
+                    if !TrackpadHaptics.playBuiltInTap(tap) { groupRenameHapticPulse += 1 }
+                }
+            }
+            AccessibilityNotification.Announcement(error.localizedDescription).post()
+            return false
+        }
         editingName = nil
         focusedGroup = nil
-        if !name.isEmpty { state.board.updateGroup(id) { $0.name = name } }
+        return true
     }
 
     private func groupMenu(_ item: GroupPlacement) -> some View {

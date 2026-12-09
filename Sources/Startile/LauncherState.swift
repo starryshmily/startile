@@ -27,6 +27,9 @@ final class LauncherState {
     var options: BoardOptions {
         didSet {
             board.allowsDuplicateApps = options.allowsDuplicateApps
+            if options.allowsDuplicateGroupNames != oldValue.allowsDuplicateGroupNames {
+                board.allowsDuplicateGroupNames = options.allowsDuplicateGroupNames
+            }
             save(options, "startile.options")
             if !options.hasSameLayoutGeometry(as: oldValue) { resizeWindow?() }
         }
@@ -42,8 +45,12 @@ final class LauncherState {
         }
     }
     var searchShortcutInUse = false
-    var shortcut: ShortcutBinding {
-        didSet { save(shortcut, "startile.shortcutBinding"); configureTrigger?() }
+    var shortcut: ShortcutBinding? {
+        didSet {
+            if let shortcut { save(shortcut, "startile.shortcutBinding") }
+            else { defaults.removeObject(forKey: "startile.shortcutBinding") }
+            configureTrigger?()
+        }
     }
     var searchShortcut: ShortcutBinding? {
         didSet {
@@ -107,7 +114,8 @@ final class LauncherState {
     var usesCustomCornerRadius: Bool { customCornerRadius != nil }
     func useScreenCornerRadius() { customCornerRadius = nil }
 
-    @ObservationIgnored var groupTitleAt: ((CGPoint) -> UUID?)?
+    @ObservationIgnored var finishGroupRenameOutside: ((CGPoint?) -> Bool)?
+    @ObservationIgnored var submitGroupRename: ((_ onlyIfDuplicate: Bool) -> Bool)?
     @ObservationIgnored var canPageSwipe: (() -> Bool)?
     @ObservationIgnored var openSettings: (() -> Void)?
     @ObservationIgnored var openHelp: (() -> Void)?
@@ -115,7 +123,6 @@ final class LauncherState {
     var panelHeightDraft: PanelHeightDraft?
     var settingsCategory = SettingsView.Category.appearance
     var error: String?
-    var renameRequest: UUID?
     private var lockedNoticePage: UUID?
     var showsLockNotice: Bool { lockedNoticePage == board.pageID && board.locked }
     var focusRequest = UUID()
@@ -149,10 +156,11 @@ final class LauncherState {
         }
         corner = HotCorner(rawValue: d.string(forKey: "hotCorner") ?? "") ?? .bottomLeft
         region = Self.load(TriggerRegion.self, key: "triggerRegion") ?? TriggerRegion()
-        shortcut = Self.load(ShortcutBinding.self, key: "startile.shortcutBinding") ?? .standard
+        shortcut = Self.load(ShortcutBinding.self, key: "startile.shortcutBinding")
         searchShortcut = Self.load(ShortcutBinding.self, key: "startile.searchShortcut")
         shortcutEnabled = d.object(forKey: "startile.shortcut") as? Bool ?? true
         board.allowsDuplicateApps = options.allowsDuplicateApps
+        board.allowsDuplicateGroupNames = options.allowsDuplicateGroupNames
     }
 
     deinit {
@@ -284,7 +292,6 @@ final class LauncherState {
 
     private func commitPage(_ index: Int) {
         lockedNoticePage = nil
-        renameRequest = nil
         board.selectPage(index)
         editing = false
         resizeWindow?()

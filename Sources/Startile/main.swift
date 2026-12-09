@@ -22,7 +22,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var screenObserver: NSObjectProtocol?
     private var appUseObserver: NSObjectProtocol?
     private var swipeMonitor: Any?
-    private var titleClickMonitor: Any?
+    private var renameClickMonitor: Any?
     private var shortcutRecorderMonitor: Any?
     private var swipeDistance: CGFloat = 0
     private enum SwipeAxis { case undecided, horizontal, vertical }
@@ -88,14 +88,14 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let consumed = MainActor.assumeIsolated { self?.handleSwipe(event) ?? false }
             return consumed ? nil : event
         }
-        titleClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            let consumed = MainActor.assumeIsolated { self?.handleTitleDoubleClick(event) ?? false }
-            return consumed ? nil : event
+        renameClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            let accepted = MainActor.assumeIsolated { self?.finishGroupRenameOutside(event) ?? true }
+            return accepted ? event : nil
         }
         shortcutRecorderMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let consumed = MainActor.assumeIsolated {
                 guard let self else { return false }
-                return self.recordShortcut(event) || self.navigateSearch(event)
+                return self.recordShortcut(event) || self.submitGroupRename(event) || self.navigateSearch(event)
             }
             return consumed ? nil : event
         }
@@ -130,14 +130,26 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
     }
 
-    private func handleTitleDoubleClick(_ event: NSEvent) -> Bool {
-        guard event.window === panel, event.clickCount == 2, !cornerInFlight, state.pageSlide == nil,
-              NSApp.modalWindow == nil, let host = panel.contentView else { return false }
+    private func finishGroupRenameOutside(_ event: NSEvent) -> Bool {
+        guard event.window === panel, let host = panel.contentView else {
+            return state.finishGroupRenameOutside?(nil) ?? true
+        }
         let p = host.convert(event.locationInWindow, from: nil)
         let point = CGPoint(x: p.x, y: host.isFlipped ? p.y : host.bounds.height - p.y)
-        guard let id = state.groupTitleAt?(point), state.board.groups.contains(where: { $0.id == id }) else { return false }
-        state.renameRequest = id
-        return true
+        return state.finishGroupRenameOutside?(point) ?? true
+    }
+
+    private func submitGroupRename(_ event: NSEvent) -> Bool {
+        guard event.window === panel,
+              event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter else { return false }
+        if let editor = panel.firstResponder as? NSTextView, editor.hasMarkedText() {
+            DispatchQueue.main.async { [weak self, weak editor] in
+                guard let self, let editor, self.panel.firstResponder === editor, !editor.hasMarkedText() else { return }
+                _ = self.state.submitGroupRename?(true)
+            }
+            return false
+        }
+        return state.submitGroupRename?(false) ?? false
     }
 
     private func handleSwipe(_ event: NSEvent) -> Bool {
@@ -195,10 +207,10 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotkey = nil
         searchHotkey = nil
         let recording = state.recordingShortcut != nil
-        if state.shortcutEnabled && !recording {
-            hotkey = HotKey(keyCode: state.shortcut.keyCode, modifiers: state.shortcut.modifiers) { [weak self] in self?.toggle() }
+        if state.shortcutEnabled, !recording, let shortcut = state.shortcut {
+            hotkey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) { [weak self] in self?.toggle() }
         }
-        state.shortcutInUse = state.shortcutEnabled && !recording && hotkey == nil
+        state.shortcutInUse = state.shortcutEnabled && state.shortcut != nil && !recording && hotkey == nil
         if !recording, let shortcut = state.searchShortcut {
             searchHotkey = HotKey(keyCode: shortcut.keyCode, modifiers: shortcut.modifiers) { [weak self] in
                 guard let self, NSApp.modalWindow == nil else { return }
@@ -367,7 +379,7 @@ final class StartileApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func hide() {
-        guard wantsPanel else { return }
+        guard wantsPanel, state.finishGroupRenameOutside?(nil) != false else { return }
         wantsPanel = false
         transitionID = UUID()
         let current = transitionID

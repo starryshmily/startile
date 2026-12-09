@@ -6,8 +6,6 @@ struct ShortcutBinding: Codable, Equatable {
     let modifiers: Int
     let display: String
 
-    static let standard = ShortcutBinding(keyCode: kVK_Space, modifiers: optionKey, display: "⌥空格")
-
     init(keyCode: Int, modifiers: Int, display: String) {
         self.keyCode = keyCode
         self.modifiers = modifiers

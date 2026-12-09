@@ -4,6 +4,33 @@ import Testing
 
 @MainActor
 struct TileBoardTests {
+    @Test func groupNamesAreUniquePerPageUnlessAllowed() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        board.addGroup(name: "Design")
+        board.addGroup(name: "设计")
+        let group = board.groups[1].id
+        #expect(throws: (any Error).self) { try board.renameGroup(group, to: "  design  ") }
+        #expect(board.groups[1].name == "设计")
+        board.addGroup(name: "Design 2")
+
+        board.allowsDuplicateGroupNames = true
+        try board.renameGroup(group, to: "Design")
+        #expect(board.groups.map(\.name) == ["Design", "Design", "Design 2"])
+        board.allowsDuplicateGroupNames = false
+        #expect(board.groups.map(\.name) == ["Design", "Design 3", "Design 2"])
+        #expect(board.undoLayout())
+        #expect(Set(board.groups.map(\.name)).count == board.groups.count)
+
+        board.addPage()
+        board.addGroup(name: "其他")
+        try board.renameGroup(board.groups[0].id, to: "Design")
+        board.addGroup(name: "Design")
+        #expect(board.groups.map(\.name) == ["Design", "Design 2"])
+    }
+
     @Test func batchPreviewMatchesCommitAndUndoRestoresBothGroups() throws {
         let suite = "StartileTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))

@@ -134,7 +134,6 @@ final class TileDragPreview {
     @ObservationIgnored var canvasScale: CGFloat = 1
     @ObservationIgnored var folderFrame: CGRect = .zero
     @ObservationIgnored var boardFrame: CGRect = .zero
-    @ObservationIgnored var titleFrames: [UUID: CGRect] = [:]
     @ObservationIgnored var allowsTitleClicks = true
     @ObservationIgnored weak var surface: DragSurface?
     @ObservationIgnored private var grabOffset = CGPoint.zero

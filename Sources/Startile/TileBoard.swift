@@ -173,6 +173,14 @@ final class TileBoard {
     @ObservationIgnored private var undoHistory: [Layout] = []
     @ObservationIgnored private var tracksUndo = true
     var allowsDuplicateApps = false
+    var allowsDuplicateGroupNames = false {
+        didSet {
+            guard !allowsDuplicateGroupNames else { return }
+            var next = layout
+            guard Self.disambiguateGroupNames(in: &next) else { return }
+            layout = next
+        }
+    }
     @ObservationIgnored private var placementCache: [UUID: (options: BoardOptions, placements: [GroupPlacement])] = [:]
 
     init(defaults: UserDefaults = .standard) {
@@ -226,7 +234,8 @@ final class TileBoard {
             next.pages[page].groups[index].tiles.append(BoardTile(id: id))
         } else {
             guard next.pages[page].groups.count < 100 else { return false }
-            next.pages[page].groups.append(TileGroup(name: "新分组", tiles: [BoardTile(id: id)]))
+            let name = availableGroupName("新分组", among: next.pages[page].groups)
+            next.pages[page].groups.append(TileGroup(name: name, tiles: [BoardTile(id: id)]))
         }
         next.initialized = true
         layout = next
@@ -260,6 +269,7 @@ final class TileBoard {
         }
         undoHistory.removeLast()
         previous.initialized = previous.initialized || layout.initialized
+        if !allowsDuplicateGroupNames { Self.disambiguateGroupNames(in: &previous) }
         tracksUndo = false
         layout = previous
         tracksUndo = true
@@ -369,7 +379,7 @@ final class TileBoard {
         guard !locked, groups.count < 100 else { return }
         var next = layout
         next.initialized = true
-        next.groups.append(TileGroup(name: String(name.prefix(200)), tiles: Array(tiles.prefix(250))))
+        next.groups.append(TileGroup(name: availableGroupName(name, among: next.groups), tiles: Array(tiles.prefix(250))))
         layout = next
     }
 
@@ -388,7 +398,8 @@ final class TileBoard {
               let tile = groups[index].tiles.first(where: { $0.id == folderID }), let folder = tile.folder else { return }
         var next = layout
         next.groups[index].tiles.removeAll { $0.id == folderID }
-        next.groups.insert(TileGroup(name: folder.name, tiles: folder.apps.map { BoardTile(id: $0) }), at: index + 1)
+        let name = availableGroupName(folder.name, among: next.groups)
+        next.groups.insert(TileGroup(name: name, tiles: folder.apps.map { BoardTile(id: $0) }), at: index + 1)
         layout = next
     }
 
@@ -537,6 +548,76 @@ final class TileBoard {
     func updateGroup(_ id: UUID, _ change: (inout TileGroup) -> Void) {
         guard !locked, let index = groups.firstIndex(where: { $0.id == id }) else { return }
         change(&layout.groups[index])
+    }
+
+    func renameGroup(_ id: UUID, to name: String) throws {
+        let name = Self.normalizedGroupName(name)
+        guard !locked, !name.isEmpty, let group = groups.first(where: { $0.id == id }), group.name != name else { return }
+        if groupNameConflicts(name, excluding: id) { throw GroupNameError.duplicate(name) }
+        updateGroup(id) { $0.name = name }
+    }
+
+    func groupNameConflicts(_ draft: String, excluding id: UUID) -> Bool {
+        let name = Self.normalizedGroupName(draft)
+        guard !allowsDuplicateGroupNames, !name.isEmpty else { return false }
+        let key = Self.groupNameKey(name)
+        return groups.contains { $0.id != id && $0.hidesLabel != true && Self.groupNameKey($0.name) == key }
+    }
+
+    private static func normalizedGroupName(_ name: String) -> String {
+        String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+    }
+
+    private enum GroupNameError: LocalizedError {
+        case duplicate(String)
+
+        var errorDescription: String? {
+            switch self {
+            case let .duplicate(name): "当前页面已存在「\(name)」分组，请使用其他名称。"
+            }
+        }
+    }
+
+    private static func groupNameKey(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "新分组" : trimmed.lowercased()
+    }
+
+    private func availableGroupName(_ name: String, among groups: [TileGroup]) -> String {
+        let base = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        let title = base.isEmpty ? "新分组" : base
+        guard !allowsDuplicateGroupNames else { return title }
+        return Self.uniqueGroupName(title, excluding: Set(groups.filter { $0.hidesLabel != true }.map { Self.groupNameKey($0.name) }))
+    }
+
+    private static func uniqueGroupName(_ name: String, excluding used: Set<String>) -> String {
+        guard used.contains(groupNameKey(name)) else { return name }
+        var number = 2
+        while true {
+            let suffix = " \(number)"
+            let candidate = String(name.prefix(200 - suffix.count)) + suffix
+            if !used.contains(groupNameKey(candidate)) { return candidate }
+            number += 1
+        }
+    }
+
+    @discardableResult
+    private static func disambiguateGroupNames(in layout: inout Layout) -> Bool {
+        var changed = false
+        for pageIndex in layout.pages.indices {
+            var seen = Set<String>()
+            let groups = layout.pages[pageIndex].groups
+            var reserved = Set(groups.filter { $0.hidesLabel != true }.map { groupNameKey($0.name) })
+            for (index, group) in groups.enumerated() where group.hidesLabel != true {
+                guard !seen.insert(groupNameKey(group.name)).inserted else { continue }
+                let base = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = uniqueGroupName(base.isEmpty ? "新分组" : base, excluding: reserved)
+                reserved.insert(groupNameKey(name))
+                layout.pages[pageIndex].groups[index].name = name
+                changed = true
+            }
+        }
+        return changed
     }
 
     @discardableResult
@@ -1181,6 +1262,7 @@ final class TileBoard {
               }) else { throw ImportError.invalid }
         var next = backup.layout
         Self.migrateGroupArrangement(in: &next)
+        if !backup.appearance.allowsDuplicateGroupNames { Self.disambiguateGroupNames(in: &next) }
         next.initialized = true
         undoHistory.removeAll()
         tracksUndo = false
@@ -1304,6 +1386,11 @@ struct BoardOptions: Codable, Equatable {
     var sidebarVisible = true
     var sidebarWidth = 236
     var savedAllowsDuplicateApps: Bool? = nil
+    var savedAllowsDuplicateGroupNames: Bool? = nil
+    var allowsDuplicateGroupNames: Bool {
+        get { savedAllowsDuplicateGroupNames ?? false }
+        set { savedAllowsDuplicateGroupNames = newValue ? true : nil }
+    }
     var allowsDuplicateApps: Bool {
         get { savedAllowsDuplicateApps ?? false }
         set { savedAllowsDuplicateApps = newValue ? true : nil }
