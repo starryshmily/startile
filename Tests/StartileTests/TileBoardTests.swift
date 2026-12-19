@@ -125,9 +125,11 @@ struct TileBoardTests {
         let options = BoardOptions()
         board.setManual(true, placements: board.placements(options: options))
         let groupPoint = CGPoint(x: 41, y: 239)
-        #expect(board.moveGroup(destination, to: groupPoint, placements: board.placements(options: options)))
+        let placements = board.placements(options: options)
+        let originalX = try #require(placements.last?.frame.minX)
+        #expect(board.moveGroup(destination, to: groupPoint, placements: placements))
         let restored = TileBoard(defaults: defaults)
-        #expect(restored.placements(options: options).last?.frame.origin == groupPoint)
+        #expect(restored.placements(options: options).last?.frame.origin == CGPoint(x: originalX, y: groupPoint.y))
         #expect(restored.placements(options: options).last?.tiles.first { $0.id == "one" }?.cell == tileCell)
 
         restored.setAutoAlignApps(true)
@@ -279,6 +281,29 @@ extension TileBoardTests {
         #expect(groups[3].frame.minY == groups[1].frame.maxY + 24)
         #expect(groups[2].frame.minY < groups[3].frame.minY)
     }
+
+    @Test func compactingManualGroupsOnlyMovesThemVertically() throws {
+        let suite = "StartileTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let board = TileBoard(defaults: defaults)
+        for name in ["Left top", "Right top", "Left bottom", "Right bottom"] { board.addGroup(name: name) }
+        let options = BoardOptions(columns: 2, groupGap: 24)
+        board.setManual(true, placements: board.placements(options: options))
+        let groups = board.placements(options: options)
+        let lowerLeft = groups[2]
+        let lowerRight = groups[3]
+        #expect(board.moveGroup(lowerLeft.id, to: CGPoint(x: lowerRight.frame.minX, y: 500),
+                                placements: groups))
+        let before = board.placements(options: options)
+        board.setManual(false, placements: before)
+        let after = TileBoard(defaults: defaults).placements(options: options)
+        #expect(after.map(\.frame.minX) == before.map(\.frame.minX))
+        #expect(after[2].frame.minY < before[2].frame.minY)
+        #expect(after[2].frame.minY == after[0].frame.maxY + 24)
+        #expect(after[3].frame.minY == after[1].frame.maxY + 24)
+    }
+
 }
 
 extension TileBoardTests {

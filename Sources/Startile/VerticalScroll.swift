@@ -7,10 +7,13 @@ struct VerticalScroll<Content: View>: View {
     var proximityWidth: CGFloat = 17
     var edgeScroll: Int = 0
     var fadesTop = false
+    var softensFolderEdges = false
+    private let folderTopFadeHeight: CGFloat = 40
     @ViewBuilder let content: () -> Content
     @State private var position = ScrollPosition()
     @State private var indicator = ScrollIndicatorState()
     @State private var isScrolled = false
+    @State private var hasMoreBelow = false
 
     var body: some View {
         ScrollView(.vertical) {
@@ -29,8 +32,11 @@ struct VerticalScroll<Content: View>: View {
             }
             .scrollPosition($position)
             .onScrollGeometryChange(for: Bool.self) { geometry in
-                fadesTop && geometry.contentOffset.y + geometry.contentInsets.top > 1
+                (fadesTop || softensFolderEdges) && geometry.contentOffset.y + geometry.contentInsets.top > 1
             } action: { _, scrolled in isScrolled = scrolled }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                softensFolderEdges && geometry.contentSize.height - geometry.visibleRect.maxY > 1
+            } action: { _, more in hasMoreBelow = more }
             .onScrollGeometryChange(for: ScrollMetrics.self) { geometry in
                 ScrollMetrics(content: geometry.contentSize.height, viewport: geometry.containerSize.height,
                               offset: max(0, geometry.contentOffset.y + geometry.contentInsets.top))
@@ -40,7 +46,26 @@ struct VerticalScroll<Content: View>: View {
             .onScrollPhaseChange { _, phase in
                 if phase != .idle { indicator.showDuringScroll() }
             }
-            .modifier(ScrollTopMask(enabled: fadesTop, scrolled: isScrolled))
+            .modifier(ScrollTopMask(enabled: fadesTop || softensFolderEdges, scrolled: isScrolled,
+                                    height: softensFolderEdges ? folderTopFadeHeight : 44, fadesBottom: hasMoreBelow))
+            .overlay(alignment: .top) {
+                if softensFolderEdges {
+                    Rectangle().fill(.ultraThinMaterial)
+                        .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
+                                                     .init(color: .black, location: 0.32),
+                                                     .init(color: .clear, location: 1)],
+                                             startPoint: .top, endPoint: .bottom))
+                        .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
+                                                     .init(color: .black, location: 0.07),
+                                                     .init(color: .black, location: 0.93),
+                                                     .init(color: .clear, location: 1)],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .frame(height: folderTopFadeHeight)
+                        .opacity(isScrolled ? 0.22 : 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .overlay(alignment: .trailing) {
                 ScrollIndicator(state: indicator, width: proximityWidth) { position.scrollTo(y: $0) }
             }
@@ -61,11 +86,13 @@ private struct ScrollTopMask: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let enabled: Bool
     let scrolled: Bool
+    let height: CGFloat
+    let fadesBottom: Bool
 
     func body(content: Content) -> some View {
         if enabled {
             content.mask {
-                ScrollTopGradient(isFaded: scrolled)
+                ScrollTopGradient(isFaded: scrolled, height: height, fadesBottom: fadesBottom)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: scrolled)
             }
         } else {
@@ -76,6 +103,8 @@ private struct ScrollTopMask: ViewModifier {
 
 struct ScrollTopGradient: View {
     let isFaded: Bool
+    var height: CGFloat = 44
+    var fadesBottom = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -86,8 +115,18 @@ struct ScrollTopGradient: View {
                 .init(color: .black.opacity(isFaded ? 0.91 : 1), location: 0.79),
                 .init(color: .black, location: 1)
             ], startPoint: .top, endPoint: .bottom)
-            .frame(height: 44)
+            .frame(height: height)
             Rectangle().fill(.black)
+            if fadesBottom {
+                LinearGradient(stops: [
+                    .init(color: .black, location: 0),
+                    .init(color: .black.opacity(0.89), location: 0.25),
+                    .init(color: .black.opacity(0.59), location: 0.50),
+                    .init(color: .black.opacity(0.21), location: 0.78),
+                    .init(color: .clear, location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+                .frame(height: 20)
+            }
         }
     }
 }

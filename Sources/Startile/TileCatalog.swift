@@ -48,9 +48,13 @@ final class TileCatalog {
         return image
     }
 
-    func rename(_ id: String, current: String) {
-        guard let text = Self.prompt("重命名磁贴", value: entries[id]?.name ?? current, placeholder: "显示名称") else { return }
-        update(id) { $0.name = text.isEmpty ? nil : String(text.prefix(200)) }
+    func rename(_ id: String, originalName: String) {
+        guard let text = Self.prompt("重命名磁贴", value: entries[id]?.name ?? originalName,
+                                     placeholder: "留空可隐藏名称", originalName: originalName) else { return }
+        let normalizedOriginal = originalName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alias = text == normalizedOriginal ? nil : String(text.prefix(200))
+        guard entries[id]?.name != alias else { return }
+        update(id) { $0.name = alias }
     }
 
     func lettering(for id: String) {
@@ -98,18 +102,58 @@ final class TileCatalog {
         }
     }
 
-    static func prompt(_ title: String, value: String = "", placeholder: String) -> String? {
+    static func prompt(_ title: String, value: String = "", placeholder: String, originalName: String? = nil) -> String? {
         let alert = NSAlert()
         alert.messageText = title
         let text = NSTextField(frame: NSRect(x: 0, y: 0, width: 290, height: 26))
         text.placeholderString = placeholder
         text.stringValue = value
-        alert.accessoryView = text
+        if let originalName {
+            let reset = TileNameResetButton(field: text, originalName: originalName)
+            let controls = NSStackView(views: [text, reset])
+            controls.spacing = 8
+            reset.widthAnchor.constraint(equalToConstant: 26).isActive = true
+            reset.heightAnchor.constraint(equalToConstant: 26).isActive = true
+            text.widthAnchor.constraint(equalToConstant: 256).isActive = true
+            controls.frame.size = controls.fittingSize
+            alert.accessoryView = controls
+        } else {
+            alert.accessoryView = text
+        }
         alert.window.initialFirstResponder = text
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         return text.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private final class TileNameResetButton: NSButton {
+    private weak var field: NSTextField?
+    private let originalName: String
+
+    init(field: NSTextField, originalName: String) {
+        self.field = field
+        self.originalName = originalName
+        super.init(frame: .zero)
+        let label = "恢复初始名称"
+        image = NSImage(systemSymbolName: "arrow.counterclockwise", accessibilityDescription: label)
+        imagePosition = .imageOnly
+        bezelStyle = .circular
+        toolTip = label
+        setAccessibilityLabel(label)
+        target = self
+        action = #selector(restore)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func restore() {
+        guard let field else { return }
+        window?.makeFirstResponder(nil)
+        field.stringValue = originalName
+        window?.makeFirstResponder(field)
     }
 }
 

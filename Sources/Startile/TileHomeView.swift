@@ -77,6 +77,14 @@ struct TileHomeView: View {
     static let padding: CGFloat = 18
     static let sidebarDividerWidth: CGFloat = 8
     private static let dragRoom: CGFloat = 160
+
+    private var folderOutlineOpacity: Double {
+        let source = openedFolder == nil ? 0 : folderProgress
+        let hasDestination = drag.destinationFolder != nil || closingDestination != nil
+        let destination = hasDestination ? (reduceMotion ? 1 : destinationProgress) : 0
+        return 1 - min(1, max(0, source, destination))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             toolbar
@@ -95,19 +103,25 @@ struct TileHomeView: View {
             .scrollEdgeEffectHidden(true, for: .top)
         }
         .background { panelBackground }
-        .overlay { folderOverlay }
-        .overlay(alignment: .topLeading) { tileResizeConfirmation }
         .overlayPreferenceValue(FolderOutlineAnchors.self) { anchors in
             GeometryReader { area in
                 ForEach(anchors.keys.sorted(), id: \.self) { key in
                     if let entry = anchors[key] {
-                        folderOutline(entry, area: area)
+                        let isSource = openedFolder?.group == entry.group && openedFolder?.tile == entry.tile
+                        let isDestination = (drag.destinationFolder ?? closingDestination)
+                            == .init(groupID: entry.group, tileID: entry.tile)
+                        FolderOutline(frame: area[entry.bounds], viewport: drag.boardFrame,
+                                      radius: entry.radius * drag.canvasScale)
+                            .opacity(isSource || isDestination ? 0 : 1)
                     }
                 }
             }
+            .opacity(folderOutlineOpacity)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+        .overlay { folderOverlay }
+        .overlay(alignment: .topLeading) { tileResizeConfirmation }
         .overlay { DragPreview(preview: drag).allowsHitTesting(false).accessibilityHidden(true) }
         .sensoryFeedback(.levelChange, trigger: groupRenameHapticPulse)
         .clipShape(panelShape)
@@ -942,17 +956,19 @@ struct TileHomeView: View {
         let gap = CGFloat(item.tileGap)
         let span = TileSpan(columns: max(1, Int(((displayed.width + gap) / item.pitch).rounded())),
                             rows: max(1, Int(((displayed.height + gap) / item.pitch).rounded())))
-        let compact = displayed.width < item.pitch || displayed.height < item.pitch
+        let compact = min(span.columns, span.rows) == 1
         let iconOnly = span.columns == 1 && span.rows == 1
-        let showName = folder != nil ? state.options.folderTileNamesVisible
-            : !iconOnly && (local != nil || website != nil || state.options.appTileNamesVisible)
-        let hoverID = item.id.uuidString + tile.id
-        let name = folder?.name ?? details?.name ?? app?.name ?? local?.lastPathComponent
+        let originalName = app?.name ?? local?.lastPathComponent
             ?? website?.host ?? tile.id.split(separator: ".").last.map(String.init) ?? tile.id
+        let name = folder?.name ?? details?.name ?? originalName
+        let accessibleName = name.isEmpty ? originalName : name
+        let showName = folder != nil ? state.options.folderTileNamesVisible
+            : !name.isEmpty && !iconOnly && (local != nil || website != nil || state.options.showsAppTileName(for: span))
+        let hoverID = item.id.uuidString + tile.id
         let tileWidth = displayed.width
         let tileHeight = displayed.height
         let size = CGSize(width: tileWidth, height: tileHeight)
-        let trailingCaption = folder == nil && showName && displayed.height < item.pitch && displayed.width >= item.pitch * 2
+        let trailingCaption = folder == nil && showName && span.rows == 1 && span.columns > 1
         let captionWidth = trailingCaption ? min(tileWidth * 0.53, 110) : 0
         let captionHeight: CGFloat = showName && !trailingCaption ? (compact ? 15 : min(30, tileHeight * 0.36)) : 0
         let aspect = state.options.tileIconProportion(for: span)
@@ -1043,7 +1059,9 @@ struct TileHomeView: View {
             if let edgeToEdge {
                 let fit = TileArtworkFit(size: size, proportion: aspect, captionHeight: captionHeight,
                                          trailingCaptionWidth: captionWidth)
-                TileEdgeArtwork(artwork: edgeToEdge, subject: fit.frame)
+                TileEdgeArtwork(artwork: edgeToEdge, size: size, subject: fit.frame,
+                                captionHeight: captionHeight, captionWidth: captionWidth,
+                                darkCaption: prefersDarkText ?? true)
             } else if let iconColor {
                 shape.fill(Color(red: iconColor.red, green: iconColor.green, blue: iconColor.blue))
             } else if !nativeIcon {
@@ -1052,16 +1070,20 @@ struct TileHomeView: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if let artwork {
-                ForEach(artwork.edgeBadges) { badge in
-                    let frame = badge.frame(in: size, radius: cornerRadius)
-                    Image(nsImage: badge.image)
-                        .resizable()
-                        .frame(width: frame.width, height: frame.height)
-                        .offset(x: frame.minX, y: frame.minY)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+            if let artwork, !artwork.edgeBadges.isEmpty {
+                ZStack(alignment: .topLeading) {
+                    ForEach(artwork.edgeBadges) { badge in
+                        let frame = badge.frame(in: size, radius: cornerRadius)
+                        Image(nsImage: badge.image)
+                            .resizable()
+                            .frame(width: frame.width, height: frame.height)
+                            .offset(x: frame.minX, y: frame.minY)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                 }
+                .frame(width: tileWidth, height: tileHeight)
+                .clipShape(shape)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: nativeIcon ? 0 : cornerRadius, style: .circular))
@@ -1111,8 +1133,8 @@ struct TileHomeView: View {
         .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.60), value: folderScale)
         .offset(x: displayed.minX, y: displayed.minY)
         .frame(width: tileFrame.width, height: tileFrame.height, alignment: .topLeading)
-        .help(folder.map { "\($0.name) · \($0.apps.count) 个项目" } ?? name)
-        .accessibilityLabel(name)
+        .help(folder.map { "\($0.name) · \($0.apps.count) 个项目" } ?? accessibleName)
+        .accessibilityLabel(accessibleName)
         .contextMenu {
             if state.board.locked {
                 Button("磁贴设置…") { state.requireUnlocked() }
@@ -1140,7 +1162,7 @@ struct TileHomeView: View {
                         if let text = TileCatalog.prompt("重命名文件夹", value: name, placeholder: "文件夹名称"),
                            !text.isEmpty { state.board.renameFolder(tile.id, in: item.id, to: text) }
                     } else {
-                        state.tileCatalog.rename(tile.id, current: name)
+                        state.tileCatalog.rename(tile.id, originalName: originalName)
                     }
                 }
                 if website != nil { websiteIconMenu(tile.id) }
@@ -1369,8 +1391,8 @@ struct TileHomeView: View {
             .onChanged { value in
                 guard tileResize == nil, checkDragUnlocked() else { return }
                 drag.begin(at: value.startLocation, sourceFrame: drag.targetFrame(item.frame), icon: nil, outline: true)
-                drag.follow(value.location)
                 let target = groupTarget(at: value.location, excluding: item.id)
+                drag.follow(CGPoint(x: target == nil ? value.startLocation.x : value.location.x, y: value.location.y))
                 if !reduceMotion, drag.groupPreview?.target == target?.id,
                    let proposed = drag.groupPreview?.placements[item.id] {
                     drag.attract(to: drag.targetFrame(proposed.frame))
@@ -1398,10 +1420,10 @@ struct TileHomeView: View {
                     finishGroupDrag(item.id)
                     return
                 }
-                let origin = CGPoint(x: max(0, item.frame.minX + value.translation.width / drag.canvasScale),
+                let origin = CGPoint(x: item.frame.minX,
                                      y: max(0, item.frame.minY + value.translation.height / drag.canvasScale))
                 let moved = withAnimation(groupSwapMotion) {
-                    state.board.moveGroup(item.id, to: origin, over: drag.canvasPoint(value.location), placements: state.groups)
+                    state.board.moveGroup(item.id, to: origin, over: drag.canvasPoint(value.location), placements: state.groups, minimumGap: state.options.groupGap)
                 }
                 if moved { finishGroupDrag(item.id) }
             }
@@ -1474,28 +1496,6 @@ struct TileHomeView: View {
         }
     }
 
-    private func folderOutline(_ entry: FolderOutlineAnchor, area: GeometryProxy) -> some View {
-        let activeDestination = drag.destinationFolder ?? closingDestination
-        let isDestination = activeDestination == .init(groupID: entry.group, tileID: entry.tile)
-        let isSource = openedFolder?.group == entry.group && openedFolder?.tile == entry.tile
-        let morphSource = isDestination ? tileInWindow(entry.tile, groupID: entry.group)
-            : isSource ? openedFolder?.source : nil
-        let progress = isDestination ? destinationProgress : isSource ? folderProgress : 0
-        let folder = (isDestination || isSource)
-            ? state.board.groups.first { $0.id == entry.group }?.tiles.first { $0.id == entry.tile }?.folder
-            : nil
-        let incoming = isDestination ? destinationIncomingIDs : []
-        let ids = (folder?.apps.filter { state.library.hidden[$0] == nil && !incoming.contains($0) } ?? []) + incoming
-        let layout = folderPanelLayout(ids: ids, available: area.size)
-        let target = layout.frame(near: morphSource, in: area.size)
-        let source = morphSource ?? ((isDestination || isSource) ? target : area[entry.bounds])
-        let board = drag.boardFrame
-        return FolderOutline(progress: progress, source: source, target: target,
-                             viewport: board, radius: entry.radius * drag.canvasScale,
-                             dimmed: openedFolder != nil || activeDestination != nil)
-            .zIndex(isDestination ? 2 : isSource ? 1 : 0)
-    }
-
     private var folderOverlay: some View {
         GeometryReader { area in
             ZStack {
@@ -1522,7 +1522,8 @@ struct TileHomeView: View {
                                     .multilineTextAlignment(.center)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else if layout.scrolls {
-                                VerticalScroll(proximityWidth: 13, edgeScroll: drag.showsFolderBoard ? 0 : drag.folderScrollDirection) {
+                                VerticalScroll(proximityWidth: 13, edgeScroll: drag.showsFolderBoard ? 0 : drag.folderScrollDirection,
+                                               softensFolderEdges: true) {
                                     folderContents(ids, apps: apps, layout: layout, selection: selection)
                                 }
                                 .frame(height: layout.viewportHeight)
@@ -1532,7 +1533,6 @@ struct TileHomeView: View {
                         }
                         .padding(.horizontal, FolderPanelLayout.sidePadding)
                         .padding(.top, FolderPanelLayout.topPadding)
-                        .padding(.bottom, FolderPanelLayout.bottomPadding)
                         .frame(width: layout.width, height: layout.height)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(space)) } action: { drag.folderFrame = $0 }
                     }
@@ -1574,7 +1574,7 @@ struct TileHomeView: View {
                 Text(folder?.name ?? "").font(.system(size: 22, weight: .semibold))
                     .lineLimit(1).frame(height: FolderPanelLayout.headerHeight)
                 if layout.scrolls {
-                    VerticalScroll(proximityWidth: 13, edgeScroll: drag.folderScrollDirection) {
+                    VerticalScroll(proximityWidth: 13, edgeScroll: drag.folderScrollDirection, softensFolderEdges: true) {
                         folderContents(ids, apps: apps, layout: layout, selection: selection, receiving: true)
                     }.frame(height: layout.viewportHeight)
                 } else {
@@ -1583,7 +1583,6 @@ struct TileHomeView: View {
             }
             .padding(.horizontal, FolderPanelLayout.sidePadding)
             .padding(.top, FolderPanelLayout.topPadding)
-            .padding(.bottom, FolderPanelLayout.bottomPadding)
             .frame(width: layout.width, height: layout.height, alignment: .top)
         }
         .allowsHitTesting(false)
@@ -1724,7 +1723,9 @@ struct TileHomeView: View {
                 let app = apps[id]
                 let local = FolderGroup.url(for: id)
                 let web = WebTile.url(for: id)
-                let name = state.tileCatalog.entries[id]?.name ?? app?.name ?? local?.lastPathComponent ?? web?.host ?? id
+                let originalName = app?.name ?? local?.lastPathComponent ?? web?.host ?? id
+                let name = state.tileCatalog.entries[id]?.name ?? originalName
+                let accessibleName = name.isEmpty ? originalName : name
                 let item = TileSelection(groupID: selection.group, id: id, folderID: selection.tile)
                 let selected = selectedTiles.contains(item)
                 Button {
@@ -1737,7 +1738,7 @@ struct TileHomeView: View {
                         let side = FolderPanelLayout.iconSide
                         folderGridIcon(id, apps: apps, size: side)
                             .frame(width: side, height: side)
-                        if local != nil || web != nil || state.options.folderAppNamesVisible {
+                        if !name.isEmpty && (local != nil || web != nil || state.options.folderAppNamesVisible) {
                             Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1)
                         }
                     }
@@ -1748,8 +1749,8 @@ struct TileHomeView: View {
                 }
                 .buttonStyle(FolderItemButtonStyle())
                 .opacity(drag.batch.contains(item) || (receiving ? destinationIncomingIDs.contains(id) : drag.folderReorder?.source == id) ? 0 : 1)
-                .help(name)
-                .accessibilityLabel(name)
+                .help(accessibleName)
+                .accessibilityLabel(accessibleName)
                 .highPriorityGesture(tileDrag(id: id, from: selection.group, fromFolder: selection.tile,
                                               icon: itemImage(id, apps: apps), folderItems: ids, folderLayout: layout))
                 .contextMenu {
@@ -1851,8 +1852,10 @@ struct TileHomeView: View {
                                     stack.allowsHitTesting(false)
                                 }
                             } else if let activate {
-                                let label = state.tileCatalog.entries[id]?.name ?? apps[id]?.name
-                                    ?? FolderGroup.url(for: id)?.lastPathComponent ?? WebTile.url(for: id)?.host ?? id
+                                let originalName = apps[id]?.name ?? FolderGroup.url(for: id)?.lastPathComponent
+                                    ?? WebTile.url(for: id)?.host ?? id
+                                let name = state.tileCatalog.entries[id]?.name ?? originalName
+                                let label = name.isEmpty ? originalName : name
                                 Button { activate(id) } label: {
                                     folderGridIcon(id, apps: apps, size: cell)
                                         .contentShape(Rectangle())
@@ -2469,7 +2472,7 @@ struct TileHomeView: View {
 
     private func updateFolderEdgeScroll(at point: CGPoint, panel: CGRect, layout: FolderPanelLayout) {
         let top = panel.minY + FolderPanelLayout.topPadding + FolderPanelLayout.headerHeight + FolderPanelLayout.headerGap
-        let bottom = panel.maxY - FolderPanelLayout.bottomPadding
+        let bottom = panel.maxY
         let direction = !layout.scrolls ? 0 : point.y < top + 15 ? -1 : point.y > bottom - 15 ? 1 : 0
         if drag.folderScrollDirection != direction { drag.folderScrollDirection = direction }
     }
@@ -2720,6 +2723,7 @@ private struct FolderMorphScene<Collapsed: View, Expanded: View, Flight: View>: 
                 shape.fill(.regularMaterial).opacity(openAmount)
             }
             .clipShape(shape)
+            .overlay { shape.strokeBorder(.primary.opacity(0.10 + openAmount * 0.03)) }
             .position(x: frame.midX, y: frame.midY)
             if flying { flight(openAmount).allowsHitTesting(false).accessibilityHidden(true) }
         }
@@ -2742,30 +2746,20 @@ private struct FolderOutlineAnchors: PreferenceKey {
     }
 }
 
-private struct FolderOutline: View, Animatable {
-    var progress: Double
-    let source: CGRect
-    let target: CGRect
+private struct FolderOutline: View {
+    let frame: CGRect
     let viewport: CGRect
     let radius: CGFloat
-    let dimmed: Bool
-
-    var animatableData: Double {
-        get { progress }
-        set { progress = newValue }
-    }
 
     var body: some View {
-        let frame = folderFrame(from: source, to: target, progress: progress)
-        let amount = min(1, max(0, progress))
         Canvas { context, _ in
-            if amount == 0 && !viewport.isEmpty {
+            if !viewport.isEmpty {
                 context.clip(to: Path(viewport.offsetBy(dx: -frame.minX, dy: -frame.minY)))
             }
             let local = CGRect(origin: .zero, size: frame.size).insetBy(dx: 0.5, dy: 0.5)
             let arc = max(0, min(radius, min(frame.width, frame.height) / 2) - 0.5)
             let path = RoundedRectangle(cornerRadius: arc, style: .circular).path(in: local)
-            context.stroke(path, with: .color(.primary.opacity((dimmed ? 0.078 : 0.10) + amount * 0.052)), lineWidth: 1)
+            context.stroke(path, with: .color(.primary.opacity(0.10)), lineWidth: 1)
         }
         .frame(width: frame.width, height: frame.height)
         .position(x: frame.midX, y: frame.midY)
@@ -2795,7 +2789,6 @@ struct FolderPanelLayout {
     }
     static let sidePadding: CGFloat = 17
     static let topPadding: CGFloat = 15
-    static let bottomPadding: CGFloat = 15
     static let headerHeight: CGFloat = 33
     static let headerGap: CGFloat = 12
     static let columnGap: CGFloat = 8
@@ -2852,7 +2845,7 @@ struct FolderPanelLayout {
         rowHeight = Self.iconSide + (showsNames ? 18 : 0)
         let rows = (itemCount + columns - 1) / columns
         let fullHeight = itemCount == 0 ? 52 : CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) * Self.rowGap
-        let chrome = Self.headerHeight + Self.headerGap + Self.topPadding + Self.bottomPadding
+        let chrome = Self.headerHeight + Self.headerGap + Self.topPadding
         let limit = max(1, min(350, available.height - 2 * Self.windowInset.height - chrome))
         scrolls = itemCount > 0 && fullHeight > limit
         if scrolls {
@@ -2925,58 +2918,67 @@ private struct ToolbarLockBubble<Search: View, Lock: View>: View, Animatable {
 
 private struct TileEdgeArtwork: View {
     let artwork: TileIconArtwork.EdgeArtwork
+    let size: CGSize
     let subject: CGRect
+    let captionHeight: CGFloat
+    let captionWidth: CGFloat
+    let darkCaption: Bool
+
+    private var isSquare: Bool { abs(size.width - size.height) < 1 }
+    private var blurRadius: CGFloat { max(4, min(size.width, size.height) * 0.11) }
+    private var captionMask: LinearGradient {
+        let trailing = captionWidth > 0
+        let length = trailing ? size.width : size.height
+        let caption = trailing ? captionWidth : captionHeight
+        let start = max(0, 1 - (caption + blurRadius * 1.4) / max(length, 1))
+        return LinearGradient(stops: [.init(color: .clear, location: start),
+                                      .init(color: .black.opacity(0.78), location: (1 + start) / 2),
+                                      .init(color: .black, location: 1)],
+                              startPoint: trailing ? .leading : .top,
+                              endPoint: trailing ? .trailing : .bottom)
+    }
 
     var body: some View {
-        Canvas(opaque: true) { context, size in
+        ZStack {
             if let plate = artwork.solidExtension {
-                let tint = Color(red: plate.red, green: plate.green, blue: plate.blue)
-                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(tint))
-                context.draw(Image(nsImage: artwork.image), in: subject)
-                return
+                Color(red: plate.red, green: plate.green, blue: plate.blue)
+                image.frame(width: subject.width, height: subject.height)
+                    .position(x: subject.midX, y: subject.midY)
+            } else {
+                if isSquare {
+                    image.frame(width: size.width, height: size.height)
+                } else {
+                    softenedBackdrop
+                    let feather = min(blurRadius, subject.width * 0.09)
+                    image.frame(width: subject.width, height: subject.height)
+                        .mask {
+                            Rectangle().padding(feather / 2)
+                                .blur(radius: feather / 2)
+                        }
+                        .position(x: subject.midX, y: subject.midY)
+                }
+                if captionHeight > 0 || captionWidth > 0 {
+                    ZStack {
+                        if isSquare { softenedBackdrop }
+                        (darkCaption ? Color.white : Color.black).opacity(0.33)
+                    }
+                    .mask(captionMask)
+                }
             }
-            let left = subject.minX, right = subject.maxX
-            let top = subject.minY, bottom = subject.maxY
-            let outside = [
-                CGRect(x: left, y: 0, width: subject.width, height: top),
-                CGRect(x: left, y: bottom, width: subject.width, height: size.height - bottom),
-                CGRect(x: 0, y: top, width: left, height: subject.height),
-                CGRect(x: right, y: top, width: size.width - right, height: subject.height),
-                CGRect(x: 0, y: 0, width: left, height: top),
-                CGRect(x: right, y: 0, width: size.width - right, height: top),
-                CGRect(x: 0, y: bottom, width: left, height: size.height - bottom),
-                CGRect(x: right, y: bottom, width: size.width - right, height: size.height - bottom)
-            ]
-            for (strip, rect) in zip(artwork.slices, outside) where rect.width > 0 && rect.height > 0 {
-                context.draw(Image(nsImage: strip), in: rect.insetBy(dx: -0.5, dy: -0.5))
-            }
-            let fade = min(14, subject.width * 0.24)
-            blendEdge(context, color: artwork.edgeColors[0], rect: CGRect(x: 0, y: 0, width: size.width, height: top),
-                      from: CGPoint(x: 0, y: top), to: CGPoint(x: 0, y: top - fade))
-            blendEdge(context, color: artwork.edgeColors[1],
-                      rect: CGRect(x: 0, y: bottom, width: size.width, height: size.height - bottom),
-                      from: CGPoint(x: 0, y: bottom), to: CGPoint(x: 0, y: bottom + fade))
-            blendEdge(context, color: artwork.edgeColors[2], rect: outside[2],
-                      from: CGPoint(x: left, y: 0), to: CGPoint(x: left - fade, y: 0))
-            blendEdge(context, color: artwork.edgeColors[3], rect: outside[3],
-                      from: CGPoint(x: right, y: 0), to: CGPoint(x: right + fade, y: 0))
-            context.draw(Image(nsImage: artwork.image), in: subject)
         }
+        .frame(width: size.width, height: size.height)
+        .clipped()
         .accessibilityHidden(true)
     }
 
-    private func blendEdge(_ context: GraphicsContext, color: AppIconColor, rect: CGRect, from: CGPoint, to: CGPoint) {
-        guard rect.width > 0, rect.height > 0, from != to else { return }
-        let tint = Color(red: color.red, green: color.green, blue: color.blue)
-        let horizontal = from.y == to.y
-        let length = horizontal ? rect.width : rect.height
-        let end = CGPoint(x: horizontal ? (to.x < from.x ? rect.minX : rect.maxX) : from.x,
-                          y: horizontal ? from.y : (to.y < from.y ? rect.minY : rect.maxY))
-        let transition = min(1, hypot(to.x - from.x, to.y - from.y) / length)
-        let gradient = Gradient(stops: [.init(color: .clear, location: 0),
-                                        .init(color: tint, location: transition),
-                                        .init(color: tint, location: 1)])
-        context.fill(Path(rect), with: .linearGradient(gradient, startPoint: from, endPoint: end))
+    private var image: some View { Image(nsImage: artwork.image).resizable() }
+
+    private var softenedBackdrop: some View {
+        let side = max(size.width, size.height)
+        return image.frame(width: side, height: side)
+            .blur(radius: blurRadius, opaque: true)
+            .frame(width: size.width, height: size.height)
+            .clipped()
     }
 }
 

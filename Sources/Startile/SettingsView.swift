@@ -149,6 +149,10 @@ struct SettingsView: View {
                     Group {
                         switchSetting("显示 App 名称", $state.options.appTileNamesVisible, defaultValue: boardDefaults.appTileNamesVisible)
                             .help("控制面板上 App 磁贴的名称。小 App 磁贴仅显示图标。")
+                        switchSetting("显示长条磁贴名称", $state.options.stripTileNamesVisible,
+                                      defaultValue: boardDefaults.stripTileNamesVisible,
+                                      info: "控制 1×2、1×3、1×4 和 2×1、3×1、4×1 App 磁贴的名称。默认关闭。请先开启「显示 App 名称」再调整。",
+                                      isAvailable: state.options.appTileNamesVisible)
                         switchSetting("显示文件夹内 App 名称", $state.options.folderAppNamesVisible, defaultValue: boardDefaults.folderAppNamesVisible)
                             .help("控制打开文件夹后，App 图标下方是否显示名称。")
                         switchSetting("显示文件夹名称", $state.options.folderTileNamesVisible, defaultValue: boardDefaults.folderTileNamesVisible)
@@ -166,9 +170,9 @@ struct SettingsView: View {
                         slider("每行分组数", $state.options.columns, 1...8, defaultValue: boardDefaults.columns, unit: "列",
                                help: "设定自动摆放时每排最多放几个群组。")
                         slider("分组间距", $state.options.groupGap, 0...100, defaultValue: boardDefaults.groupGap, fine: true,
-                               help: "调节自动排布时相邻群组之间的留白。")
+                               help: "调节群组之间的留白。拖动分组标题可在本列上下移动，拖到另一个分组可换位。")
                         slider("磁贴间距", $state.options.tileGap, 0...32, defaultValue: boardDefaults.tileGap, fine: true,
-                               help: "统一调节每个群组内磁贴之间的空隙。")
+                               help: "调节同一群组内相邻磁贴之间的空隙，所有群组共用此设置。")
                     }.disabled(state.board.locked)
                 }
             case .apps:
@@ -409,21 +413,27 @@ struct SettingsView: View {
         loginItemStatus = SMAppService.mainApp.status
     }
 
-    private func switchSetting(_ title: String, _ value: Binding<Bool>, defaultValue: Bool) -> some View {
-        setting(title, value, defaultValue: defaultValue) {
-            Toggle(title, isOn: value)
+    private func switchSetting(_ title: String, _ value: Binding<Bool>, defaultValue: Bool,
+                               info: String? = nil, isAvailable: Bool = true) -> some View {
+        setting(title, value, defaultValue: defaultValue, info: info, isAvailable: isAvailable) {
+            Toggle(title, isOn: isAvailable ? value : .constant(false))
                 .toggleStyle(GlassSettingsSwitch())
         }
     }
 
     private func setting<Value: Equatable, Control: View>(_ title: String, _ value: Binding<Value>, defaultValue: Value,
+                                                          info: String? = nil, isAvailable: Bool = true,
                                                           @ViewBuilder control: () -> Control) -> some View {
-        LabeledContent(title) {
+        LabeledContent {
             HStack(spacing: 10) {
                 control().labelsHidden()
                 SettingResetButton(title: title) { value.wrappedValue = defaultValue }
                     .disabled(value.wrappedValue == defaultValue)
             }
+            .disabled(!isAvailable)
+        } label: {
+            if let info { SettingHelpLabel(title: title, help: info) }
+            else { Text(title) }
         }
     }
 

@@ -5,6 +5,25 @@ import Testing
 
 @MainActor
 struct DisplayPreferencesTests {
+    @Test func stripNamesAreOptInAcrossBothOrientations() throws {
+        var options = try JSONDecoder().decode(BoardOptions.self, from: JSONEncoder().encode(BoardOptions()))
+        let strips = (2...4).flatMap { length in
+            [TileSpan(columns: length, rows: 1), TileSpan(columns: 1, rows: length)]
+        }
+        #expect(!options.stripTileNamesVisible)
+        #expect(strips.allSatisfy { !options.showsAppTileName(for: $0) })
+        #expect(options.showsAppTileName(for: TileSpan(columns: 2, rows: 2)))
+        options.stripTileNamesVisible = true
+        options = try JSONDecoder().decode(BoardOptions.self, from: JSONEncoder().encode(options))
+        #expect(strips.allSatisfy { options.showsAppTileName(for: $0) })
+        #expect(!options.showsAppTileName(for: TileSpan(columns: 1, rows: 1)))
+        options.appTileNamesVisible = false
+        #expect(strips.allSatisfy { !options.showsAppTileName(for: $0) })
+        options.appTileNamesVisible = true
+        options.stripTileNamesVisible = false
+        #expect(strips.allSatisfy { !options.showsAppTileName(for: $0) })
+    }
+
     @Test func olderLayoutsUseDefaultTileSizeAndNewScaleAffectsGeometry() throws {
         let data = Data(#"{"columns":3,"groupGap":24,"tileGap":8,"sidebarVisible":true,"sidebarWidth":236}"#.utf8)
         var options = try JSONDecoder().decode(BoardOptions.self, from: data)
@@ -209,7 +228,25 @@ struct DisplayPreferencesTests {
         #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 1)
     }
 
-    @Test func neutralPlateWithColoredEdgeDetailsKeepsTheBadgeWithoutThePlate() throws {
+    @Test func gradientPlateDropsAnEnclosingRimAndKeepsTheCenter() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 12, dy: 12), xRadius: 27, yRadius: 27).fill()
+            let plate = NSBezierPath(roundedRect: rect.insetBy(dx: 17, dy: 17), xRadius: 22, yRadius: 22)
+            NSGradient(starting: NSColor(srgbRed: 0.47, green: 0.65, blue: 0.85, alpha: 1),
+                       ending: NSColor(srgbRed: 0.24, green: 0.39, blue: 0.69, alpha: 1))?.draw(in: plate, angle: -45)
+            NSColor.white.setFill()
+            CGRect(x: 60, y: 56, width: 40, height: 48).fill()
+            return true
+        }
+        let foreground = try #require(TileIconArtwork.make(icon)?.foreground)
+        let rep = NSBitmapImageRep(cgImage: try #require(foreground.cgImage(forProposedRect: nil, context: nil, hints: nil)))
+        #expect(rep.colorAt(x: 80, y: 13)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 13, y: 80)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 1)
+    }
+
+    @Test func neutralPlateRemovesCornerLabelAndKeepsCentralArtwork() throws {
         let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
             let plate = NSBezierPath(roundedRect: rect.insetBy(dx: 8, dy: 8), xRadius: 20, yRadius: 20)
             NSGraphicsContext.saveGraphicsState()
@@ -235,24 +272,72 @@ struct DisplayPreferencesTests {
         let bitmap = try #require(glyph.cgImage(forProposedRect: nil, context: nil, hints: nil))
         let rep = NSBitmapImageRep(cgImage: bitmap)
         #expect(artwork.edgeToEdge == nil)
-        #expect(artwork.hasEdgeDetails)
-        let badge = try #require(artwork.edgeBadges.first)
-        #expect(artwork.edgeBadges.count == 1)
-        #expect(badge.anchor == .bottomLeft)
-        let badgeBitmap = try #require(badge.image.cgImage(forProposedRect: nil, context: nil, hints: nil))
-        let badgeRep = NSBitmapImageRep(cgImage: badgeBitmap)
-        let keepsLetter = (0..<badgeRep.pixelsHigh).contains { y in
-            (0..<badgeRep.pixelsWide).contains { x in
-                guard let color = badgeRep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
-                return color.alphaComponent > 0.95 && color.redComponent > 0.9 && color.greenComponent > 0.9
-            }
-        }
-        #expect(keepsLetter)
+        #expect(artwork.edgeBadges.isEmpty)
         #expect(rep.colorAt(x: 15, y: 133)?.alphaComponent == 0)
         #expect(rep.colorAt(x: 20, y: 133)?.alphaComponent == 0)
         #expect(rep.colorAt(x: 44, y: 115)?.alphaComponent == 1)
         #expect(rep.colorAt(x: 122, y: 132)?.alphaComponent == 0)
         #expect(rep.colorAt(x: 80, y: 80)?.alphaComponent == 1)
+    }
+
+    @Test func broadRoundedCornerRibbonIsRemovedWithoutErasingMainMark() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            let plate = NSBezierPath(roundedRect: rect.insetBy(dx: 8, dy: 8), xRadius: 26, yRadius: 26)
+            NSGraphicsContext.saveGraphicsState()
+            plate.addClip()
+            NSColor(srgbRed: 0.20, green: 0.48, blue: 0.91, alpha: 1).setFill()
+            rect.fill()
+            let ribbon = NSBezierPath()
+            ribbon.move(to: CGPoint(x: 8, y: 43))
+            ribbon.line(to: CGPoint(x: 77, y: 8))
+            ribbon.line(to: CGPoint(x: 8, y: 8))
+            ribbon.close()
+            NSColor.systemOrange.setFill()
+            ribbon.fill()
+            NSColor.white.setFill()
+            NSAttributedString(string: "PRO", attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .bold),
+                                                            .foregroundColor: NSColor.white])
+                .draw(at: CGPoint(x: 14, y: 16))
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: CGRect(x: 64, y: 71, width: 35, height: 35)).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            return true
+        }
+        let artwork = try #require(TileIconArtwork.make(icon))
+        #expect(artwork.edgeBadges.isEmpty)
+        let foreground = try #require(artwork.foreground)
+        let bitmap = try #require(foreground.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect(rep.colorAt(x: 8, y: 8)?.alphaComponent == 0)
+    }
+
+    @Test func insetCornerBadgeIsRemovedWithoutErasingMainMark() throws {
+        let icon = NSImage(size: CGSize(width: 160, height: 160), flipped: false) { rect in
+            let plate = NSBezierPath(roundedRect: rect.insetBy(dx: 8, dy: 8), xRadius: 24, yRadius: 24)
+            NSGraphicsContext.saveGraphicsState()
+            plate.addClip()
+            NSColor(srgbRed: 0.18, green: 0.44, blue: 0.88, alpha: 1).setFill()
+            rect.fill()
+            let badge = NSBezierPath()
+            badge.move(to: CGPoint(x: 18, y: 18))
+            badge.line(to: CGPoint(x: 18, y: 54))
+            badge.line(to: CGPoint(x: 72, y: 18))
+            badge.close()
+            NSColor.systemYellow.setFill()
+            badge.fill()
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: CGRect(x: 69, y: 74, width: 34, height: 34)).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            return true
+        }
+
+        let artwork = try #require(TileIconArtwork.make(icon))
+        #expect(artwork.edgeBadges.isEmpty)
+        let foreground = try #require(artwork.foreground)
+        let bitmap = try #require(foreground.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let rep = NSBitmapImageRep(cgImage: bitmap)
+        #expect(rep.colorAt(x: 25, y: 135)?.alphaComponent == 0)
+        #expect(rep.colorAt(x: 85, y: 70)?.alphaComponent == 1)
     }
 
     @Test func neutralIconKeepsDarkArtworkNearTheSides() throws {
@@ -322,10 +407,6 @@ struct DisplayPreferencesTests {
         let rep = NSBitmapImageRep(cgImage: bitmap)
         #expect(rep.colorAt(x: 0, y: 0)?.alphaComponent == 1)
         #expect((rep.colorAt(x: 80, y: 80)?.usingColorSpace(.sRGB)?.greenComponent ?? 0) > 0.95)
-        #expect(artwork.slices.map(\.size) == [
-            CGSize(width: 160, height: 1), CGSize(width: 160, height: 1),
-            CGSize(width: 1, height: 160), CGSize(width: 1, height: 160)
-        ] + Array(repeating: CGSize(width: 1, height: 1), count: 4))
         #expect(!artwork.prefersDarkCaption)
     }
 

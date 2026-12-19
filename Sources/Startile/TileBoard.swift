@@ -71,6 +71,7 @@ struct TileGroup: Codable, Identifiable, Equatable {
     var manual = false
     var position: TileCell?
     var origin: TileCell?
+    var compactAnchor: TileCell?
     var tiles: [BoardTile] = []
     var displayName: String { hidesLabel == true ? "无标签群组" : name }
 }
@@ -515,11 +516,19 @@ final class TileBoard {
               let from = groups.firstIndex(where: { $0.id == source }),
               let to = groups.firstIndex(where: { $0.id == target }) else { return nil }
         var next = groups
-        if manual {
+        if manual || groups.contains(where: { $0.compactAnchor != nil }) {
             let current = placements(options: options)
-            guard let a = current.first(where: { $0.id == source }), let b = current.first(where: { $0.id == target }) else { return nil }
-            next[from].origin = TileCell(x: Int(b.frame.minX), y: Int(b.frame.minY))
-            next[to].origin = TileCell(x: Int(a.frame.minX), y: Int(a.frame.minY))
+            guard let a = current.first(where: { $0.id == source }), let b = current.first(where: { $0.id == target })
+            else { return nil }
+            let destination = TileCell(x: Int(b.frame.minX), y: Int(b.frame.minY))
+            let source = TileCell(x: Int(a.frame.minX), y: Int(a.frame.minY))
+            if manual {
+                next[from].origin = destination
+                next[to].origin = source
+            } else {
+                next[from].compactAnchor = destination
+                next[to].compactAnchor = source
+            }
         }
         let item = next.remove(at: from)
         next.insert(item, at: to)
@@ -535,12 +544,13 @@ final class TileBoard {
 
     private static func setGroupArrangement(_ enabled: Bool, in layout: inout Layout, placements: [GroupPlacement]) {
         layout.manual = enabled
-        guard enabled else { return }
         let origins = Dictionary(uniqueKeysWithValues: placements.map {
             ($0.id, TileCell(x: Int($0.frame.minX), y: Int($0.frame.minY)))
         })
         for index in layout.groups.indices {
-            layout.groups[index].origin = origins[layout.groups[index].id]
+            let origin = origins[layout.groups[index].id]
+            layout.groups[index].origin = enabled ? origin : nil
+            layout.groups[index].compactAnchor = enabled ? nil : origin
             layout.groups[index].position = nil
         }
     }
@@ -621,7 +631,7 @@ final class TileBoard {
     }
 
     @discardableResult
-    func moveGroup(_ id: UUID, to location: CGPoint, over pointer: CGPoint? = nil, placements: [GroupPlacement]) -> Bool {
+    func moveGroup(_ id: UUID, to location: CGPoint, over pointer: CGPoint? = nil, placements: [GroupPlacement], minimumGap: Int = 0) -> Bool {
         guard !locked, let source = placements.first(where: { $0.id == id }),
               let index = groups.firstIndex(where: { $0.id == id }) else { return false }
 
@@ -634,10 +644,11 @@ final class TileBoard {
             return true
         }
 
-        let origin = TileCell(x: min(12_000, max(0, Int(location.x.rounded()))),
+        let origin = TileCell(x: Int(source.frame.minX.rounded()),
                               y: min(48_000, max(0, Int(location.y.rounded()))))
         let frame = CGRect(x: CGFloat(origin.x), y: CGFloat(origin.y), width: source.frame.width, height: source.frame.height)
-        guard !placements.contains(where: { $0.id != id && $0.frame.overlaps(frame) }) else { return false }
+        let clearance = frame.insetBy(dx: 0, dy: -CGFloat(minimumGap))
+        guard !placements.contains(where: { $0.id != id && $0.frame.overlaps(clearance) }) else { return false }
         var next = layout
         if !manual { Self.setGroupArrangement(true, in: &next, placements: placements) }
         next.groups[index].origin = origin
@@ -1184,6 +1195,16 @@ final class TileBoard {
             pending.append(item)
         }
         let gap = CGFloat(options.groupGap)
+        if !manual {
+            let anchored = pending.filter { $0.group.compactAnchor != nil }
+                .sorted { ($0.group.compactAnchor?.y ?? 0) < ($1.group.compactAnchor?.y ?? 0) }
+            for var item in anchored {
+                let x = CGFloat(item.group.compactAnchor?.x ?? 0)
+                item.frame.origin = CGPoint(x: x, y: compactY(at: x, size: item.frame.size, below: placed, gap: gap, horizontalClearance: 0))
+                placed.append(item)
+            }
+            pending.removeAll { $0.group.compactAnchor != nil }
+        }
         let baseline = (placed.map(\.frame.maxY).max() ?? -gap) + gap
         var x: CGFloat = 0
         var manualRowY = baseline
@@ -1200,20 +1221,28 @@ final class TileBoard {
                 y = manualRowY
                 manualRowHeight = max(manualRowHeight, item.frame.height)
             } else {
-                // Only groups that share horizontal space can block a group
-                // from moving up, even when their widths differ.
-                let blockers = placed.map(\.frame).filter { x < $0.maxX + gap && $0.minX < right + gap }
-                    .sorted { $0.minY < $1.minY }
-                for blocker in blockers {
-                    if y + item.frame.height + gap <= blocker.minY { break }
-                    y = max(y, blocker.maxY + gap)
-                }
+                y = compactY(at: x, size: item.frame.size, below: placed, gap: gap, horizontalClearance: gap)
             }
             item.frame.origin = CGPoint(x: x, y: y)
             placed.append(item)
             x = right + gap
         }
-        return placed
+        guard !manual, groups.contains(where: { $0.compactAnchor != nil }) else { return placed }
+        let placements = Dictionary(uniqueKeysWithValues: placed.map { ($0.id, $0) })
+        return groups.compactMap { placements[$0.id] }
+    }
+
+    private static func compactY(at x: CGFloat, size: CGSize, below placed: [GroupPlacement],
+                                 gap: CGFloat, horizontalClearance: CGFloat) -> CGFloat {
+        let blockers = placed.map(\.frame)
+            .filter { x < $0.maxX + horizontalClearance && $0.minX < x + size.width + horizontalClearance }
+            .sorted { $0.minY < $1.minY }
+        var y: CGFloat = 0
+        for blocker in blockers {
+            if y + size.height + gap <= blocker.minY { break }
+            y = max(y, blocker.maxY + gap)
+        }
+        return y
     }
 
     private struct Backup: Codable {
@@ -1243,6 +1272,7 @@ final class TileBoard {
                   (2...14).contains(group.width) && group.name.count <= 200
                       && group.tiles.count <= 250 && Set(group.tiles.map(\.id)).count == group.tiles.count
                       && Self.valid(group.origin, x: 12_000, y: 48_000)
+                      && Self.valid(group.compactAnchor, x: 12_000, y: 48_000)
                       && Self.valid(group.position, x: 214, y: 857)
                       && group.tiles.allSatisfy { tile in
                           Self.validAppID(tile.id) && Self.valid(tile.position, x: 14, y: 1_000)
@@ -1401,6 +1431,7 @@ struct BoardOptions: Codable, Equatable {
     var usesAppIconColor: Bool? = nil
     var customTileCornerRadius: Int? = nil
     var hidesAppTileNames: Bool? = nil
+    var showsStripTileNames: Bool? = nil
     var showsFolderTileNames: Bool? = nil
     var savedFolderAppNamesVisible: Bool? = nil
     var appTileNamesVisible: Bool {
@@ -1409,6 +1440,16 @@ struct BoardOptions: Codable, Equatable {
             if savedFolderAppNamesVisible == nil { savedFolderAppNamesVisible = appTileNamesVisible }
             hidesAppTileNames = newValue ? nil : true
         }
+    }
+
+    var stripTileNamesVisible: Bool {
+        get { showsStripTileNames ?? false }
+        set { showsStripTileNames = newValue ? true : nil }
+    }
+
+    func showsAppTileName(for span: TileSpan) -> Bool {
+        guard appTileNamesVisible, span.columns > 1 || span.rows > 1 else { return false }
+        return min(span.columns, span.rows) > 1 || stripTileNamesVisible
     }
 
     var folderAppNamesVisible: Bool {

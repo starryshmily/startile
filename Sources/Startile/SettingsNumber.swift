@@ -4,17 +4,50 @@ struct SettingHelpLabel: View {
     let title: String
     let help: String
 
+    @State private var hovering = false
+    @State private var showsHoverHelp = false
+    @State private var showsPinnedHelp = false
+
     var body: some View {
         HStack(spacing: 5) {
             Text(title)
-            Image(systemName: "info.circle")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
-                .help(help)
-                .accessibilityLabel(help)
+            Button {
+                showsPinnedHelp.toggle()
+                showsHoverHelp = false
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 19, height: 21)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { inside in
+                hovering = inside
+                if !inside { showsHoverHelp = false }
+            }
+            .task(id: hovering) {
+                guard hovering, !showsPinnedHelp else { return }
+                try? await Task.sleep(for: .milliseconds(300))
+                if !Task.isCancelled, hovering { showsHoverHelp = true }
+            }
+            .popover(isPresented: Binding(
+                get: { showsHoverHelp || showsPinnedHelp },
+                set: { if !$0 { showsHoverHelp = false; showsPinnedHelp = false } }
+            ), arrowEdge: .bottom) { helpText }
+            .accessibilityLabel("\(title)帮助")
+            .accessibilityHint(help)
         }
+    }
+
+    private var helpText: some View {
+        Text(help)
+            .font(.callout)
+            .frame(maxWidth: 250, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary) }
     }
 }
 

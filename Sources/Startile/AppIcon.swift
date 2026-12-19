@@ -185,7 +185,7 @@ struct TileIconArtwork {
 
         func frame(in tile: CGSize, radius: CGFloat) -> CGRect {
             let shortSide = min(tile.width, tile.height)
-            let side = anchor.isCorner ? max(shortSide * 0.33, radius * 1.1) : shortSide * proportion * 0.78
+            let side = shortSide * proportion * (anchor.isCorner ? 1 : 0.78)
             let scale = side / max(image.size.width, image.size.height)
             let width = image.size.width * scale, height = image.size.height * scale
             func position(_ fraction: CGFloat, along length: CGFloat, badge extent: CGFloat) -> CGFloat {
@@ -208,14 +208,13 @@ struct TileIconArtwork {
 
     struct EdgeArtwork {
         let image: NSImage
-        let slices: [NSImage]
         let edgeColors: [AppIconColor]
         let prefersDarkCaption: Bool
         let solidExtension: AppIconColor?
     }
 
     private enum AccentPixel: UInt8 {
-        case background, candidate, visited, detail, plateHighlight, connectedForeground
+        case background, candidate, visited, detail, plateHighlight, plateRim, connectedForeground, cornerLabel
     }
 
     private struct EdgeDetail {
@@ -254,6 +253,7 @@ struct TileIconArtwork {
         guard width >= side / 2, height >= side / 2 else { return nil }
 
         let bounds = CGRect(x: minX, y: minY, width: width, height: height)
+        removeCornerLabels(pixels: pixels, side: side, bounds: bounds)
         if let artwork = removingCircularBackplate(context: context, pixels: pixels, side: side, bounds: bounds) {
             return artwork
         }
@@ -277,7 +277,7 @@ struct TileIconArtwork {
             return originalArtwork(allowPlateRemoval: false)
         }
 
-        // Inspect both sides, where a rounded backplate is visible behind the central artwork.
+        // Sample all four sides so wide artwork cannot dominate the plate color.
         var edgeColors: [AppIconColor] = []
         for fx in [0.10, 0.15, 0.85, 0.90] {
             for step in 0...10 {
@@ -287,8 +287,17 @@ struct TileIconArtwork {
                 if pixels[i + 3] >= 230 { edgeColors.append(color(at: i)) }
             }
         }
+        for fy in [0.08, 0.13, 0.87, 0.92] {
+            for step in 0...10 {
+                let x = minX + Int(Double(width) * (0.28 + 0.046 * Double(step)))
+                let y = minY + Int(Double(height) * fy)
+                let i = offset(x, y)
+                if pixels[i + 3] >= 230 { edgeColors.append(color(at: i)) }
+            }
+        }
         let clusters = edgeColors.map { seed in edgeColors.filter { $0.distance(to: seed) <= 0.11 } }
-        guard let cluster = clusters.max(by: { $0.count < $1.count }), cluster.count >= 25 else {
+        guard let cluster = clusters.max(by: { $0.count < $1.count }),
+              cluster.count * 5 >= edgeColors.count * 3 else {
             return originalArtwork()
         }
         let count = Double(cluster.count)
@@ -342,6 +351,11 @@ struct TileIconArtwork {
         }
         let edgeDetails = markEdgeDetails(in: &accents, side: side, bounds: bounds)
         let hasEdgeDetails = !edgeDetails.isEmpty
+        if hasSquareBacking, accents.contains(.plateRim),
+           let artwork = removingEnclosingRim(context: context, pixels: pixels, side: side, bounds: bounds,
+                                               accents: accents, edgeDetails: edgeDetails) {
+            return artwork
+        }
 
         // Reject a matte that would erase a substantial portion of the original
         // high-contrast artwork or keep a rim-shaped band around the edges.
@@ -352,7 +366,7 @@ struct TileIconArtwork {
             for y in minY...maxY {
                 for x in minX...maxX {
                     let i = offset(x, y)
-                    guard accents[i / 4] != .plateHighlight, pixels[i + 3] >= 230,
+                    guard accents[i / 4] != .plateHighlight, accents[i / 4] != .plateRim, pixels[i + 3] >= 230,
                           color(at: i).distance(to: backgrounds[y]) >= upper + 0.025 else { continue }
                     strongPixels += 1
                     let inset = min(Double(min(x - minX, maxX - x)) / Double(width),
@@ -373,7 +387,7 @@ struct TileIconArtwork {
             for x in 0..<side {
                 let i = offset(x, y)
                 guard pixels[i + 3] > 0 else { continue }
-                if accents[i / 4] == .plateHighlight {
+                if accents[i / 4] == .plateHighlight || accents[i / 4] == .plateRim {
                     pixels.advanced(by: i).update(repeating: 0, count: 4)
                     continue
                 }
@@ -396,6 +410,65 @@ struct TileIconArtwork {
         if usesContour { removeDetachedRimPixels(pixels, side: side, bounds: bounds) }
         return plateArtwork(color: plate, context: context, pixels: pixels, side: side, bounds: bounds,
                             edgeDetails: usesContour ? [] : edgeDetails, hasEdgeDetails: hasEdgeDetails)
+    }
+
+    private static func removingEnclosingRim(context: CGContext, pixels: UnsafeMutablePointer<UInt8>,
+                                             side: Int, bounds: CGRect, accents: [AccentPixel],
+                                             edgeDetails: [EdgeDetail]) -> Self? {
+        func sample(_ x: Int, _ y: Int) -> AppIconColor {
+            let i = (y * side + x) * 4
+            let alpha = Double(max(1, pixels[i + 3]))
+            return AppIconColor(red: Double(pixels[i]) / alpha, green: Double(pixels[i + 1]) / alpha,
+                                blue: Double(pixels[i + 2]) / alpha)
+        }
+        func mix(_ a: AppIconColor, _ b: AppIconColor, fraction t: Double) -> AppIconColor {
+            AppIconColor(red: a.red + (b.red - a.red) * t, green: a.green + (b.green - a.green) * t,
+                         blue: a.blue + (b.blue - a.blue) * t)
+        }
+        // Fit a two-axis gradient from inside the rim. Reject uneven corner
+        // samples so this path cannot flatten a textured or multicolored icon.
+        let samples: [AppIconColor?] = [0.22, 0.78].flatMap { fy in
+            [0.18, 0.82].map { fx in
+                let x = Int(bounds.minX + bounds.width * fx), y = Int(bounds.minY + bounds.height * fy)
+                let colors = (-1...1).flatMap { dy in (-1...1).map { dx in sample(x + dx, y + dy) } }
+                let middle = colors[4]
+                guard colors.allSatisfy({ $0.distance(to: middle) < 0.07 }) else { return nil }
+                return middle
+            }
+        }
+        guard let topLeft = samples[0], let topRight = samples[1], let bottomLeft = samples[2], let bottomRight = samples[3],
+              [topRight, bottomLeft, bottomRight].allSatisfy({ $0.distance(to: topLeft) < 0.32 }) else { return nil }
+        let plate = mix(mix(topLeft, topRight, fraction: 0.5), mix(bottomLeft, bottomRight, fraction: 0.5), fraction: 0.5)
+        let badges = edgeDetails.filter {
+            min($0.bounds.width, $0.bounds.height) >= min(bounds.width, bounds.height) * 0.07
+                && CGFloat($0.pixels.count) >= $0.bounds.width * $0.bounds.height * 0.25
+        }
+        var protectedAccents = [AccentPixel](repeating: .background, count: side * side)
+        for badge in badges {
+            for index in badge.pixels { protectedAccents[index] = .detail }
+        }
+        for y in 0..<side {
+            let fy = (Double(y) - bounds.minY) / bounds.height
+            let left = mix(topLeft, bottomLeft, fraction: (fy - 0.22) / 0.56)
+            let right = mix(topRight, bottomRight, fraction: (fy - 0.22) / 0.56)
+            for x in 0..<side {
+                let index = y * side + x
+                let fx = (Double(x) - bounds.minX) / bounds.width
+                let edge = min(fx, 1 - fx, fy, 1 - fy)
+                let color = sample(x, y)
+                let background = mix(left, right, fraction: (fx - 0.18) / 0.64)
+                let contrast = smooth((color.distance(to: background) - 0.075) / 0.12)
+                let accent = accents[index]
+                let protected = containsDetail(in: protectedAccents, at: index, side: side)
+                let weight = accent == .plateRim ? 0 : protected ? 1 : contrast * smooth((edge - 0.070) / 0.09)
+                for channel in 0..<4 {
+                    let i = index * 4 + channel
+                    pixels[i] = UInt8((Double(pixels[i]) * weight).rounded())
+                }
+            }
+        }
+        return plateArtwork(color: plate, context: context, pixels: pixels, side: side, bounds: bounds,
+                            edgeDetails: badges, hasEdgeDetails: !badges.isEmpty)
     }
 
     private static func removingSmoothPlate(context: CGContext, pixels: UnsafeMutablePointer<UInt8>,
@@ -474,7 +547,7 @@ struct TileIconArtwork {
             let backgroundChroma = chroma(backgrounds[y])
             for x in left...right {
                 let index = y * side + x
-                guard accents[index] != .plateHighlight, let color = sample(x, y) else { continue }
+                guard accents[index] != .plateHighlight, accents[index] != .plateRim, let color = sample(x, y) else { continue }
                 let edge = min(x - rowBounds[y].low, rowBounds[y].high - x,
                                y - columnBounds[x].low, columnBounds[x].high - y)
                 let difference = color.distance(to: backgrounds[y])
@@ -508,7 +581,7 @@ struct TileIconArtwork {
             let detail = component.bounds
             let span = min(bounds.width, bounds.height)
             let proportion = max(detail.width, detail.height) / span
-            guard min(detail.width, detail.height) >= span * 0.10, proportion <= 0.39 else { continue }
+            guard min(detail.width, detail.height) >= span * 0.10 else { continue }
             let tolerance = span * 0.023
             let left = detail.minX - bounds.minX <= tolerance
             let right = bounds.maxX + 1 - detail.maxX <= tolerance
@@ -518,6 +591,7 @@ struct TileIconArtwork {
             if (left || right) && (top || bottom) {
                 anchor = top ? (left ? .topLeft : .topRight) : (left ? .bottomLeft : .bottomRight)
             } else {
+                guard proportion <= 0.39 else { continue }
                 // Require a compact, filled component touching the source edge.
                 // Thin rules, shadows and bevel highlights remain in the artwork.
                 guard CGFloat(component.pixels.count) >= detail.width * detail.height * 0.56 else { continue }
@@ -656,17 +730,6 @@ struct TileIconArtwork {
                 result[destination + 3] = 255
             }
         }
-        guard let image = output.makeImage() else { return nil }
-        let edges = [0, side - 1]
-        let slices = [CGRect(x: 0, y: 0, width: side, height: 1),
-                      CGRect(x: 0, y: side - 1, width: side, height: 1),
-                      CGRect(x: 0, y: 0, width: 1, height: side),
-                      CGRect(x: side - 1, y: 0, width: 1, height: side)]
-            + edges.flatMap { y in edges.map { x in CGRect(x: x, y: y, width: 1, height: 1) } }
-        let strips = slices.compactMap { rect in
-            image.cropping(to: rect).map { NSImage(cgImage: $0, size: rect.size) }
-        }
-        guard strips.count == slices.count else { return nil }
         // The bitmap starts at the top. Sample the lower center where the title is drawn.
         func sampledColor(columns: [Int], rows: [Int]) -> AppIconColor {
             var red = 0, green = 0, blue = 0
@@ -697,11 +760,58 @@ struct TileIconArtwork {
         let neutral = samples.filter {
             max($0.red, $0.green, $0.blue) - min($0.red, $0.green, $0.blue) < 0.075
         }
-        let solidExtension = neutral.first { reference in
+        let neutralExtension = neutral.first { reference in
             neutral.count(where: { $0.distance(to: reference) < 0.075 }) * 4 >= samples.count * 3
         }
+        // Look just inside a thin decorative rim for a common plate color.
+        let innerInset = side / 8
+        let innerSides = [
+            center.map { sampledColor(columns: [$0], rows: [innerInset]) },
+            center.map { sampledColor(columns: [$0], rows: [side - 1 - innerInset]) },
+            center.map { sampledColor(columns: [innerInset], rows: [$0]) },
+            center.map { sampledColor(columns: [side - 1 - innerInset], rows: [$0]) },
+        ]
+        let innerSamples = innerSides.flatMap { $0 }
+        let inliers = innerSamples.map { reference in
+            innerSides.map { $0.filter { $0.distance(to: reference) <= 0.085 } }
+        }.filter { $0.allSatisfy { $0.count >= 5 } }
+            .map { $0.flatMap { $0 } }.max { $0.count < $1.count }
+        var solidExtension = neutralExtension
+        if solidExtension == nil, let inliers, inliers.count * 4 >= innerSamples.count * 3 {
+            let count = Double(inliers.count)
+            let plate = AppIconColor(red: inliers.reduce(0) { $0 + $1.red } / count,
+                                     green: inliers.reduce(0) { $0 + $1.green } / count,
+                                     blue: inliers.reduce(0) { $0 + $1.blue } / count)
+            let rimExists = samples.count { $0.distance(to: plate) > 0.10 } >= samples.count / 3
+            if rimExists {
+                // Protect compact edge artwork while blending a continuous thin rim into the plate.
+                var accents = [AccentPixel](repeating: .background, count: side * side)
+                for y in 0..<side {
+                    for x in 0..<side where sampledColor(columns: [x], rows: [y]).distance(to: plate) > 0.15 {
+                        accents[y * side + x] = .candidate
+                    }
+                }
+                _ = markEdgeDetails(in: &accents, side: side,
+                                    bounds: CGRect(x: 0, y: 0, width: side - 1, height: side - 1),
+                                    minimumThickness: 3)
+                let base = [plate.red * 255, plate.green * 255, plate.blue * 255]
+                for y in 0..<side {
+                    for x in 0..<side {
+                        let edge = Double(min(x, side - 1 - x, y, side - 1 - y)) / Double(side)
+                        guard edge < 0.20 else { continue }
+                        let accent = accents[y * side + x]
+                        let keep = accent == .detail || accent == .connectedForeground ? 1 : smooth((edge - 0.10) / 0.10)
+                        let start = index(x, y)
+                        for channel in 0..<3 {
+                            result[start + channel] = UInt8((base[channel] * (1 - keep) + Double(result[start + channel]) * keep).rounded())
+                        }
+                    }
+                }
+                solidExtension = plate
+            }
+        }
+        guard let image = output.makeImage() else { return nil }
         return EdgeArtwork(image: NSImage(cgImage: image, size: NSSize(width: side, height: side)),
-                           slices: strips,
                            edgeColors: edgeColors,
                            prefersDarkCaption: solidExtension?.prefersDarkText ?? captionBackground.prefersDarkText,
                            solidExtension: solidExtension)
@@ -808,8 +918,53 @@ struct TileIconArtwork {
                     hasEdgeDetails: false)
     }
 
+    private static func removeCornerLabels(pixels: UnsafeMutablePointer<UInt8>, side: Int, bounds: CGRect) {
+        func color(at index: Int) -> AppIconColor {
+            let offset = index * 4
+            let alpha = Double(max(1, pixels[offset + 3]))
+            return AppIconColor(red: Double(pixels[offset]) / alpha,
+                                green: Double(pixels[offset + 1]) / alpha,
+                                blue: Double(pixels[offset + 2]) / alpha)
+        }
+        let samples = [0.08, 0.14, 0.86, 0.92].flatMap { edge in
+            (0...10).flatMap { step -> [AppIconColor] in
+                let along = 0.25 + Double(step) * 0.05
+                return [(edge, along), (along, edge)].compactMap { x, y in
+                    let index = Int(bounds.minY + bounds.height * y) * side + Int(bounds.minX + bounds.width * x)
+                    return pixels[index * 4 + 3] >= 230 ? color(at: index) : nil
+                }
+            }
+        }
+        guard let cluster = samples.map({ seed in samples.filter { $0.distance(to: seed) < 0.08 } })
+            .max(by: { $0.count < $1.count }), cluster.count * 5 >= samples.count * 3 else { return }
+        let count = Double(cluster.count)
+        let plate = AppIconColor(red: cluster.reduce(0) { $0 + $1.red } / count,
+                                 green: cluster.reduce(0) { $0 + $1.green } / count,
+                                 blue: cluster.reduce(0) { $0 + $1.blue } / count)
+        var accents = [AccentPixel](repeating: .background, count: side * side)
+        for index in accents.indices where pixels[index * 4 + 3] >= 128 {
+            if color(at: index).distance(to: plate) > 0.22 { accents[index] = .candidate }
+        }
+        let labels = markEdgeDetails(in: &accents, side: side, bounds: bounds, removingCornerLabels: true)
+        // Fill the complete horizontal span so plate-colored lettering inside
+        // a promotional ribbon disappears with its surrounding color block.
+        for label in labels {
+            for y in Int(label.bounds.minY)..<Int(label.bounds.maxY) {
+                let columns = label.pixels.filter { $0 / side == y }.map { $0 % side }
+                guard let first = columns.min(), let last = columns.max() else { continue }
+                for x in max(0, first - 1)...min(side - 1, last + 1) {
+                    let offset = (y * side + x) * 4
+                    let alpha = Double(pixels[offset + 3])
+                    pixels[offset] = UInt8((plate.red * alpha).rounded())
+                    pixels[offset + 1] = UInt8((plate.green * alpha).rounded())
+                    pixels[offset + 2] = UInt8((plate.blue * alpha).rounded())
+                }
+            }
+        }
+    }
+
     private static func markEdgeDetails(in accents: inout [AccentPixel], side: Int, bounds: CGRect,
-                                        minimumThickness: Int = 0) -> [EdgeDetail] {
+                                        minimumThickness: Int = 0, removingCornerLabels: Bool = false) -> [EdgeDetail] {
         var details: [EdgeDetail] = []
         var component: [Int] = []
         let interior = bounds.insetBy(dx: bounds.width * 0.22, dy: bounds.height * 0.22)
@@ -843,8 +998,33 @@ struct TileIconArtwork {
             let rimDistance = max(1, shortSide * 0.02)
             let nearHorizontalRim = min(CGFloat(bottom) - bounds.minY, bounds.maxY - CGFloat(top)) <= rimDistance
             let nearVerticalRim = min(CGFloat(left) - bounds.minX, bounds.maxX - CGFloat(right)) <= rimDistance
+            if removingCornerLabels,
+               min(CGFloat(left) - bounds.minX, bounds.maxX - CGFloat(right)) <= shortSide * 0.12,
+               min(CGFloat(bottom) - bounds.minY, bounds.maxY - CGFloat(top)) <= shortSide * 0.12,
+               CGFloat(componentWidth) <= bounds.width * 0.68,
+               CGFloat(componentHeight) <= bounds.height * 0.68,
+               min(componentWidth, componentHeight) >= Int(shortSide * 0.10),
+               component.count * 5 >= componentWidth * componentHeight,
+               component.count * 100 < componentWidth * componentHeight * 86
+                    || max(componentWidth, componentHeight) * 100 >= min(componentWidth, componentHeight) * 135,
+               interiorCount * 20 < component.count {
+                for index in component { accents[index] = .cornerLabel }
+                details.append(EdgeDetail(bounds: CGRect(x: left, y: bottom, width: componentWidth, height: componentHeight),
+                                          pixels: component))
+                continue
+            }
+            if removingCornerLabels { continue }
             // An isolated, straight sliver against the outer plate is a bevel highlight.
             // Keeping it as an accent would leave a visible line after the plate is removed.
+            // A thin enclosing component belongs to the source plate. A logo
+            // that reaches just one edge, or runs through the center, stays intact.
+            if CGFloat(componentWidth) >= bounds.width * 0.8,
+               CGFloat(componentHeight) >= bounds.height * 0.8,
+               component.count * 5 < componentWidth * componentHeight,
+               interiorCount * 20 < component.count {
+                for index in component { accents[index] = .plateRim }
+                continue
+            }
             let thickness = max(1, Int(shortSide * 0.02))
             if (nearHorizontalRim && componentHeight <= thickness && componentWidth >= max(6, componentHeight * 5))
                 || (nearVerticalRim && componentWidth <= thickness && componentHeight >= max(6, componentWidth * 5)) {
@@ -860,9 +1040,20 @@ struct TileIconArtwork {
                 for index in component { accents[index] = .connectedForeground }
                 continue
             }
-            if nearEdge, component.count >= 8, CGFloat(right - left) <= bounds.width * 0.44,
-               CGFloat(top - bottom) <= bounds.height * 0.44,
-               min(right - left, top - bottom) >= minimumThickness {
+            let cornerReach = shortSide * 0.12
+            let nearHorizontalCorner = min(CGFloat(bottom) - bounds.minY, bounds.maxY - CGFloat(top)) <= cornerReach
+            let nearVerticalCorner = min(CGFloat(left) - bounds.minX, bounds.maxX - CGFloat(right)) <= cornerReach
+            let fillRatio = CGFloat(component.count) / CGFloat(componentWidth * componentHeight)
+            let cornerShape = CGFloat(max(componentWidth, componentHeight))
+                >= CGFloat(min(componentWidth, componentHeight)) * 1.35 || fillRatio < 0.86
+            let cornerAccent = nearHorizontalCorner && nearVerticalCorner && cornerShape
+                && CGFloat(componentWidth) <= bounds.width * 0.58
+                && CGFloat(componentHeight) <= bounds.height * 0.58
+                && CGFloat(component.count) >= CGFloat(componentWidth * componentHeight) * 0.22
+            let compactEdgeAccent = nearEdge && CGFloat(componentWidth) <= bounds.width * 0.44
+                && CGFloat(componentHeight) <= bounds.height * 0.44
+            if (cornerAccent || compactEdgeAccent), component.count >= 8,
+               min(componentWidth, componentHeight) >= minimumThickness {
                 for index in component { accents[index] = .detail }
                 details.append(EdgeDetail(bounds: CGRect(x: left, y: bottom, width: right - left + 1, height: top - bottom + 1),
                                           pixels: component))
